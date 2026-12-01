@@ -139,6 +139,7 @@ type extractor struct {
 	currentTransaction string
 	currentThreadID    uint32
 	currentRowQuery    string
+	auditTables map[string]struct{}
 	transactionEpochUS int64
 	lastEpochUS        int64
 	// 事件自身 header 的时间戳（秒级）。事务内所有事件的 EventEpochUS 都会被
@@ -334,6 +335,7 @@ func (x *extractor) emit(record outputEvent) error {
 		}
 	}
 	x.outputSequence++
+	if x.auditTables != nil && record.TableName == "" {return nil}
 	if x.slim && record.Operation == "TRANSACTION" {
 		return nil
 	}
@@ -893,6 +895,24 @@ func (x *extractor) handleRows(
 	}
 	databaseName := byteText(event.Table.Schema)
 	tableName := byteText(event.Table.Table)
+	if x.auditTables != nil {
+		if operation == "UPDATE" && len(event.Rows)%2 != 0 {
+			return fmt.Errorf("update rows event has odd row-image count %d",len(event.Rows))
+		}
+		if len(event.SkippedColumns)!=0 && len(event.SkippedColumns)!=len(event.Rows) {
+			return fmt.Errorf("row/skipped-column metadata mismatch: %d/%d", len(event.Rows), len(event.SkippedColumns))
+		}
+		if _,take:=x.auditTables[databaseName+"\x00"+tableName]; !take {
+			x.fallbackTransaction(start)
+			if x.epochUS(binlogEvent.Header)<=0 && len(event.Rows)!=0 {
+				return fmt.Errorf("event %s at position %d has no valid timestamp",binlogEvent.Header.EventType.String(),start)
+			}
+			n:=len(event.Rows)
+			if operation=="UPDATE" {n/=2}
+			x.outputSequence+=uint64(n)
+			return nil
+		}
+	}
 	names := columnNames(event.Table)
 	descriptions, err := columnsDescription(event.Table, names)
 	if err != nil {
@@ -911,6 +931,7 @@ func (x *extractor) handleRows(
 		}
 	}
 	rowQuery := x.currentRowQuery
+	if x.auditTables != nil {rowQuery=""}
 	if x.slim {
 		rowQuery = truncateRunes(rowQuery, slimRowQueryRunes)
 	}
@@ -1366,6 +1387,7 @@ func run(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int
 		false,
 		"read stdin and emit size, SHA-256 and Alibaba-compatible CRC64 as JSON",
 	)
+	auditScope:=flags.String("audit-scope-file","","JSON array of [database,table] pairs; stream only selected row images without SQL")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -1415,6 +1437,27 @@ func run(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int
 	}
 	extractor := newExtractor(writer, *sourceFileID, normalizedFlavor)
 	extractor.slim = *slim
+	if *auditScope!="" {
+		if !*slim || output!=nil {
+			fmt.Fprintln(stderr,"--audit-scope-file requires --slim without --output-dir")
+			return 2
+		}
+		data,err:=os.ReadFile(*auditScope)
+		if err!=nil {fmt.Fprintln(stderr,"read audit scope:",err);return 2}
+		var pairs [][]string
+		if err=json.Unmarshal(data,&pairs);err!=nil || len(pairs)==0 {
+			fmt.Fprintln(stderr,"invalid or empty audit scope");return 2
+		}
+		extractor.auditTables=make(map[string]struct{},len(pairs))
+		for _,pair:=range pairs {
+			if len(pair)!=2 || pair[0]=="" || pair[1]=="" || strings.ContainsRune(pair[0],0) || strings.ContainsRune(pair[1],0) {
+				fmt.Fprintln(stderr,"invalid audit scope table pair");return 2
+			}
+			key:=pair[0]+"\x00"+pair[1]
+			if _,exists:=extractor.auditTables[key];exists {fmt.Fprintln(stderr,"duplicate audit scope table pair");return 2}
+			extractor.auditTables[key]=struct{}{}
+		}
+	}
 	if *rowBinary {
 		if !*slim || output != nil {
 			fmt.Fprintln(stderr, "--rowbinary needs --slim and cannot be combined with --output-dir")

@@ -1,0 +1,49 @@
+name: audit-parser
+on:
+  push:
+    branches: [fix/audit-semantic-backfill]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  parser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - run: python tools/public_sanitization_check.py --history
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.5'
+          cache-dependency-path: parser-go/go.sum
+      - name: Test and build only the native parser
+        working-directory: parser-go
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          go test ./...
+          mkdir -p "$RUNNER_TEMP/audit-parser"
+          go build -trimpath -ldflags='-s -w' -o "$RUNNER_TEMP/audit-parser/binlog-parser" .
+          rc=0
+          "$RUNNER_TEMP/audit-parser/binlog-parser" --help > "$RUNNER_TEMP/audit-scope-help.txt" 2>&1 || rc=$?
+          test "$rc" -eq 2
+          grep -q -- --audit-scope-file "$RUNNER_TEMP/audit-scope-help.txt"
+          sha256sum "$RUNNER_TEMP/audit-parser/binlog-parser" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish immutable parser-only artifact
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:audit-parser-${GITHUB_SHA}"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          cd "$RUNNER_TEMP/audit-parser"
+          printf '%s\n' 'FROM scratch' 'COPY binlog-parser /binlog-parser' 'ENTRYPOINT ["/binlog-parser"]' > Dockerfile
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$image" .
+          rc=0
+          docker run --rm --network none "$image" --help > "$RUNNER_TEMP/audit-image-help.txt" 2>&1 || rc=$?
+          test "$rc" -eq 2
+          grep -q -- --audit-scope-file "$RUNNER_TEMP/audit-image-help.txt"
+          docker push "$image"
