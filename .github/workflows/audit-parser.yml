@@ -30,7 +30,7 @@ jobs:
           rc=0
           "$RUNNER_TEMP/audit-parser/binlog-parser" --help > "$RUNNER_TEMP/audit-scope-help.txt" 2>&1 || rc=$?
           test "$rc" -eq 2
-          grep -q -- --audit-scope-file "$RUNNER_TEMP/audit-scope-help.txt"
+          grep -q -- '-audit-scope-file' "$RUNNER_TEMP/audit-scope-help.txt"
           sha256sum "$RUNNER_TEMP/audit-parser/binlog-parser" >> "$GITHUB_STEP_SUMMARY"
       - name: Publish immutable parser-only artifact
         env:
@@ -45,5 +45,5 @@ jobs:
           rc=0
           docker run --rm --network none "$image" --help > "$RUNNER_TEMP/audit-image-help.txt" 2>&1 || rc=$?
           test "$rc" -eq 2
-          grep -q -- --audit-scope-file "$RUNNER_TEMP/audit-image-help.txt"
+          grep -q -- '-audit-scope-file' "$RUNNER_TEMP/audit-image-help.txt"
           docker push "$image"
