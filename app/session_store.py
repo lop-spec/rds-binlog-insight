@@ -53,6 +53,8 @@ class SessionStore:
             for name in ("sql_chars", "sql_truncated"):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE abnormal ADD COLUMN {name} INTEGER")
+            if "lock_evidence" not in columns:
+                conn.execute("ALTER TABLE abnormal ADD COLUMN lock_evidence TEXT")
             conn.commit()
 
     def _connect(self) -> sqlite3.Connection:
@@ -79,17 +81,19 @@ class SessionStore:
         sql = str(row.get("sql") or "")
         sql_chars = max(len(sql), int(row.get("sql_chars") or 0))
         sql_truncated = int(bool(row.get("sql_truncated")) or sql_chars > len(sql))
+        evidence = json.dumps({k: row[k] for k in ("blocking", "waiting_locks", "blocking_session_ids", "trx_started", "trx_read_only", "thread_id") if k in row}, ensure_ascii=False)
         previous = conn.execute(
             "SELECT * FROM abnormal WHERE instance=? AND node=? AND session_id=? AND user=? AND client=? AND last_us>=? "
             "ORDER BY last_us DESC LIMIT 1", (instance, node, row["session_id"], row["user"], row["client"], ts_us - gap_us)).fetchone()
         if previous is None:
             conn.execute(
                 "INSERT INTO abnormal (instance,node,session_id,first_us,last_us,seen,user,client,db,command,state,max_seconds,"
-                "max_trx_seconds,kinds,holder,holder_basis,sql,sql_chars,sql_truncated) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "max_trx_seconds,kinds,holder,holder_basis,sql,sql_chars,sql_truncated,lock_evidence) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (instance, node, row["session_id"], ts_us, ts_us, 1, row["user"], row["client"], row["database"], row["command"],
                  row["state"], row["seconds"], row["trx_seconds"], json.dumps(kinds), int(bool(row.get("holder"))),
-                 str(row.get("holder_basis") or ""), sql, sql_chars, sql_truncated))
+                 str(row.get("holder_basis") or ""), sql, sql_chars, sql_truncated, evidence))
             return
+        evidence = json.dumps({**json.loads(previous["lock_evidence"] or "{}"), **json.loads(evidence)}, ensure_ascii=False)
         # Keep the first statement, but allow its clipped prefix to be completed on a later sighting.
         # A different statement on a reused connection must not replace the original evidence.
         if previous["sql"] and not (len(sql) > len(previous["sql"]) and sql.startswith(previous["sql"])):
@@ -98,10 +102,10 @@ class SessionStore:
         merged = [kind for kind in KIND_LABELS if kind in known]   # the page's order, not alphabetical
         conn.execute(
             "UPDATE abnormal SET last_us=MAX(last_us,?), seen=seen+1, db=?, command=?, state=?, max_seconds=MAX(max_seconds,?), "
-            "max_trx_seconds=MAX(max_trx_seconds,?), kinds=?, holder=MAX(holder,?), holder_basis=?, sql=?, sql_chars=?, sql_truncated=? WHERE id=?",
+            "max_trx_seconds=MAX(max_trx_seconds,?), kinds=?, holder=MAX(holder,?), holder_basis=?, sql=?, sql_chars=?, sql_truncated=?, lock_evidence=? WHERE id=?",
             (ts_us, row["database"] or previous["db"], row["command"], row["state"], row["seconds"], row["trx_seconds"],
              json.dumps(merged), int(bool(row.get("holder"))), str(row.get("holder_basis") or previous["holder_basis"]),
-             sql, sql_chars, sql_truncated, previous["id"]))
+             sql, sql_chars, sql_truncated, evidence if evidence != "{}" else previous["lock_evidence"], previous["id"]))
 
     def history(self, instance: str, node: str, start_us: int, end_us: int, limit: int = MAX_HISTORY_ROWS, cursor: str = '') -> dict[str, Any]:
         """Abnormal sessions seen between two instants (one node, or every node with ``node=""``), lock-holder candidates first and then newest first, and how
@@ -127,6 +131,7 @@ class SessionStore:
         shown = rows[:limit]
         return {
             "sessions": [{
+                **json.loads(row["lock_evidence"] or "{}"),
                 "node_id": row["node"], "session_id": row["session_id"], "first_us": row["first_us"], "last_us": row["last_us"],
                 "seen": row["seen"], "user": row["user"], "client": row["client"], "database": row["db"], "command": row["command"],
                 "state": row["state"], "max_seconds": row["max_seconds"], "max_trx_seconds": row["max_trx_seconds"],

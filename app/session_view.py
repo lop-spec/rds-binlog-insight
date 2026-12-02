@@ -1,21 +1,4 @@
-"""Session management: what the DAS session page shows, rebuilt from one ``GetMySQLAllSessionAsync`` snapshot.
-
-DAS's page has an instance card (abnormal / active sessions, longest execution), session statistics by user, client and
-database, a session list, and three kinds of abnormal session on RDS MySQL: a statement running longer than 30 s (a
-blocking one, e.g. waiting for a table metadata lock), a transaction open longer than 30 s, and a transaction that has run
-nothing for 10 s (a COMMIT probably forgotten). All of them are derivable from the fields the snapshot carries (Command,
-Time, State, TrxId, TrxDuration), so this module computes them itself and adds one thing DAS does not show: when sessions
-wait for a metadata lock, the sessions that can be holding it.
-
-Ending a session is not done here. The service has a read-only identity and no account that may kill, so "kill" is a
-text: ``build_kill_statements`` writes the KILL statements, and nothing else, for a person to run on the node. Nothing in
-this module talks to a database.
-
-A cluster-edition instance has no address per node: a person connects to the read/write splitting address, where a plain
-statement lands on a node the proxy picks and the id of a session is only meaningful on its own node. Each statement is
-therefore written with the proxy's routing hint (``/*FORCE_NODE='<node id>'*/`` for a standby, ``/*FORCE_MASTER*/`` for the
-primary); on a direct connection the hint is only a comment.
-"""
+"""Classify live sessions, attach proven MDL blockers, and generate (never execute) routed KILL text."""
 from __future__ import annotations
 
 import re
@@ -23,21 +6,23 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
 
+from .session_locks import apply_locks
+
 # DAS's own definition for RDS MySQL (session management > abnormal sessions); a caller may pass others.
 DEFAULT_THRESHOLDS = {"blocking_s": 30, "trx_s": 30, "idle_trx_s": 10}
 # DAS: a session is active when its command is Query or Execute, or when it sits in an unfinished transaction.
-RUNNING_COMMANDS = frozenset({"query", "execute"})
+RUNNING_COMMANDS = frozenset({"query", "execute", "prepare", "fetch", "field list"})
 LIST_ACTIVE_LIMIT = 1000     # rows of one node's list beyond the flagged ones are capped (a node holds ~1200 sessions)
 LIST_OTHER_LIMIT = 1500
 STATS_LIMIT = 30
-HOLDER_LIMIT = 20
 MAX_KILL_SESSIONS = 200
 # What a node id must look like to be written inside a hint (they come from the node registry; this is the second lock).
 NODE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 # Waits that are about a lock held by somebody else's transaction or statement (the victims of a stuck DDL).
 LOCK_WAIT_WORDS = ("metadata lock", "global read lock", "backup lock", "commit lock", "table flush", "row lock", "record lock", "innodb lock")
-INTERNAL_USERS = frozenset({'system user','event_scheduler','aliyun_root','rdsinternal','rdsadmin','rdsrepl'})
+INTERNAL_USERS = frozenset({'system user','event_scheduler','aliyun_root','rdsinternal','rdsadmin','rdsrepl','replicator'})
 KIND_LABELS = {
+    "mdl_blocker": "持锁阻塞",
     "long_running": "语句运行过久",
     "lock_wait": "等待锁",
     "long_trx": "事务过长",
@@ -107,15 +92,15 @@ def _session(item: dict[str, Any], thresholds: dict[str, int]) -> dict[str, Any]
     sql = str(item.get("SqlText") or "")
     seconds = _seconds(item.get("Time"))
     trx_id = str(item.get("TrxId") or "").strip()
-    in_trx = trx_id not in ("", "0", "None", "null")
+    in_trx = bool(item.get("TrxStarted")) or trx_id not in ("", "0", "None", "null")
     trx_seconds = _seconds(item.get("TrxDuration")) if in_trx else 0
     running = command.lower() in RUNNING_COMMANDS
     session_id = _session_id(item.get("SessionId"))
-    waiting = running and is_lock_wait(state)
+    waiting = is_lock_wait(state)
     kinds = []
     if running and seconds > thresholds["blocking_s"]:
         kinds.append("long_running")
-    if waiting and seconds > thresholds["blocking_s"]:
+    if waiting:
         kinds.append("lock_wait")
     if in_trx and trx_seconds > thresholds["trx_s"]:
         kinds.append("long_trx")
@@ -125,34 +110,11 @@ def _session(item: dict[str, Any], thresholds: dict[str, int]) -> dict[str, Any]
     return {
         "session_id": session_id, "user": user, "client": str(item.get("Client") or ""), "database": str(item.get("DbName") or ""),
         "command": command, "state": state, "seconds": seconds, "trx_id": trx_id if in_trx else "", "trx_seconds": trx_seconds,
-        "sql": sql, "sql_chars": len(sql), "sql_truncated": False, "active": running or in_trx, "running": running, "waiting": waiting,
-        "kinds": kinds, "protected": protected_reason(user, command, session_id), "holder": False,
+        "sql": sql, "sql_chars": len(sql), "sql_truncated": False, "active": running or in_trx or waiting, "running": running, "waiting": waiting,
+        "kinds": kinds, "protected": str(item.get("ProtectedReason") or protected_reason(user, command, session_id)), "holder": False,
+        "client_endpoint": str(item.get("ClientEndpoint") or ""), "trx_started": str(item.get("TrxStarted") or ""),
+        "trx_read_only": bool(item.get("TrxReadOnly")),
     }
-
-
-def _holders(sessions: list[dict[str, Any]]) -> dict[str, Any]:
-    """Sessions that can be holding the lock the waiting sessions queue for.
-
-    Only reasoning from the snapshot: whoever holds a metadata lock got it before the oldest waiter started waiting, so a
-    candidate is a session whose transaction (or running statement) is at least that old and is not itself waiting. DAS does
-    not name the holder; the exact one needs ``performance_schema.metadata_locks`` on the node (the check statements do).
-    """
-    waiters = [row for row in sessions if row["waiting"]]
-    if not waiters:
-        return {"waiters": 0, "oldest_wait_s": 0, "candidates": 0}
-    oldest = max(row["seconds"] for row in waiters)
-    candidates = []
-    for row in sessions:
-        if row["waiting"]:
-            continue
-        if row["trx_id"] and row["trx_seconds"] >= oldest:
-            candidates.append((row["trx_seconds"], "transaction", row))
-        elif row["running"] and row["seconds"] >= oldest:
-            candidates.append((row["seconds"], "statement", row))
-    candidates.sort(key=lambda item: (-item[0], item[2]["session_id"] or 0))
-    for rank, (_, basis, row) in enumerate(candidates[:HOLDER_LIMIT], 1):
-        row.update(holder=True, holder_basis=basis, holder_rank=rank)
-    return {"waiters": len(waiters), "oldest_wait_s": oldest, "candidates": min(len(candidates), HOLDER_LIMIT)}
 
 
 def _stats(sessions: list[dict[str, Any]], field: str) -> list[dict[str, Any]]:
@@ -172,7 +134,7 @@ def build_session_view(data: dict[str, Any], now_us: int, thresholds: dict[str, 
     snapshot = data.get("SessionData") or {}
     listed = snapshot.get("SessionList") or []
     sessions = [_session(item, thresholds) for item in listed if isinstance(item, dict)]
-    holders = _holders(sessions)
+    holders = apply_locks(sessions, data.get("MetadataLocks") or {})
     running = [row for row in sessions if row["running"]]
     kinds = {kind: sum(kind in row["kinds"] for row in sessions) for kind in KIND_LABELS}
     abnormal = [row for row in sessions if row["kinds"]]
@@ -200,7 +162,7 @@ def build_session_view(data: dict[str, Any], now_us: int, thresholds: dict[str, 
                   "database": _stats(sessions, "database")[:STATS_LIMIT],
                   "more": {name: max(len({row[field] for row in sessions}) - STATS_LIMIT, 0)
                            for name, field in (("user", "user"), ("client", "client"), ("database", "database"))}},
-        'holder_scope': 'unverified_candidates_not_proven_blockers',
+        'holder_scope': 'metadata_locks', 'identity': data.get('Direct') or {},
         "sessions": chosen, "truncated": len(chosen) < len(sessions),
     }
 
@@ -216,7 +178,7 @@ def route_hint(node: dict[str, Any]) -> tuple[str, str]:
     role = str(node.get('role') or '')
     if node.get('hint_style') == 'FORCE_SLAVE':
         return ('FORCE_MASTER', '/*FORCE_MASTER*/ ') if role == 'primary' else ('FORCE_SLAVE', '/*FORCE_SLAVE*/ ') if role == 'secondary' else ('', '')
-    if role == 'primary' and not node.get('route_by_identity'):
+    if role == 'primary':
         return 'FORCE_MASTER', '/*FORCE_MASTER*/ '
     node_id = str(node.get("node_id") or "")
     if NODE_ID_PATTERN.fullmatch(node_id):
@@ -246,12 +208,14 @@ def build_kill_statements(node: dict[str, Any], sessions: list[dict[str, Any]], 
             raise ValueError("会话号必须是整数")
         if session_id in keep or any(item["session_id"] == session_id for item in skipped):
             continue
-        reason = protected_reason(str(row.get("user") or ""), str(row.get("command") or ""), session_id)
+        reason = row.get("protected") or protected_reason(str(row.get("user") or ""), str(row.get("command") or ""), session_id)
+        if not reason and mode == "query" and str(row.get("command") or "").lower() == "sleep":
+            reason = "空闲连接没有执行中的语句；释放事务锁请用 KILL CONNECTION"
         if reason:
             skipped.append({"session_id": session_id, "reason": reason})
         else:
             keep[session_id] = row
-    verb = "KILL" if mode == "connection" else "KILL QUERY"
+    verb = "KILL CONNECTION" if mode == "connection" else "KILL QUERY"
     hint_name, hint = route_hint(node)
     ids = sorted(keep)
     statements = [f"{hint}{verb} {session_id};" for session_id in ids]

@@ -113,24 +113,22 @@ class SessionService:
 
     # -- ending sessions is a text -------------------------------------------
     def kill_statements(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """One text of KILL statements for every node in ``payload["nodes"]`` (``{node_id, snapshot_us, sessions}`` each; a
-        ``lock_waiters`` from an older page is ignored); a payload with ``node_id`` and ``sessions`` at the top is the one-node
-        form of the same request.
-
-        The page's snapshot must be at most 30 s old. What is written comes from a fresh read of the node, not from the rows the
-        page sent: every picked session must still be on the node, and a MySQL session must still belong to the same user and
-        client address it had when the person picked it (a thread id is not reused while the server runs, so that is the same
-        connection); a MongoDB operation must still run on the same connection (``connNNN``)."""
+        """Generate only, from an uncached node read. A stale/finished selection cannot invalidate other live selections."""
         instance, mode = str(payload.get("instance") or "").strip(), str(payload.get("mode") or "connection")
+        purpose = str(payload.get("purpose") or "selected")
+        if purpose not in ("selected", "mdl_blockers"):
+            raise ValueError("purpose 必须是 selected 或 mdl_blockers")
         nodes = payload.get("nodes")
         if nodes is None:
-            nodes = [{key: payload[key] for key in ("node_id", "snapshot_us", "sessions") if key in payload}]
+            nodes = [{key: payload[key] for key in ("node_id", "snapshot_us", "sessions", "identity") if key in payload}]
         if not isinstance(nodes, list) or not nodes or not all(isinstance(item, dict) for item in nodes):
             raise ValueError("nodes 必须是非空的节点数组")
         known, generated_us = self._known(instance), self._wall_us()
         mongo = is_mongo(instance)
+        if purpose == "mdl_blockers":
+            mode = "connection"
         hint_style = "FORCE_NODE" if mongo else self.live.standby_hint(instance)
-        parts: list[dict[str, Any]] = []
+        parts = []
         for item in nodes:
             node = str(item.get("node_id") or "").strip()
             if not node or node not in known:
@@ -138,46 +136,58 @@ class SessionService:
             if any(part["node_id"] == node for part in parts):
                 raise ValueError("同一个节点只能出现一次")
             sessions = item.get("sessions")
-            if not isinstance(sessions, list) or not all(isinstance(row, dict) for row in sessions):
-                raise ValueError("sessions 必须是会话对象数组")
+            if not isinstance(sessions, list) or not sessions or not all(isinstance(row, dict) for row in sessions):
+                raise ValueError("sessions 必须是非空的会话对象数组")
+            if any(type(row.get("session_id")) is not int for row in sessions):
+                raise ValueError("会话号必须是整数")
             snapshot_us = item.get("snapshot_us")
-            if isinstance(snapshot_us, bool) or not isinstance(snapshot_us, int) or snapshot_us <= 0:
+            if type(snapshot_us) is not int or snapshot_us <= 0:
                 raise ValueError("snapshot_us 必须是快照时间（微秒）")
-            if generated_us - snapshot_us > 30_000_000 or snapshot_us > generated_us + 5_000_000:
+            if mongo and (generated_us - snapshot_us > 30_000_000 or snapshot_us > generated_us + 5_000_000):
                 raise SessionRequestError('SESSIONS_STALE_SNAPSHOT', '快照已过期，请刷新并重新核对；未生成KILL')
             builder = build_mongo_session_view if mongo else build_session_view
-            trusted = self.live.view(instance, node, lambda data, stamp: builder(data, stamp))
-            observed = int(trusted['observed_at_us'])
-            if generated_us-observed > 30_000_000:
-                raise SessionRequestError('SESSIONS_STALE_SNAPSHOT', '快照已变化，请刷新重新选择；未生成KILL')
-            wanted = {row.get('session_id') for row in sessions}
-            verified = [row for row in trusted['sessions'] if row['session_id'] in wanted]
-            if len({row['session_id'] for row in verified}) != len(wanted):
-                raise SessionRequestError('SESSIONS_CHANGED', '所选会话已不存在，请刷新；未生成KILL')
-            shown = {row.get('session_id'): row for row in sessions}
-            for row in verified:
-                seen = shown[row['session_id']]
-                if row['protected']:
-                    continue                                       # skipped below whatever the page said this session was
-                if mongo:
-                    same = str(seen.get('connection', row['connection'])) == row['connection']
+            trusted = self.live.view(instance, node, lambda data, stamp: builder(data, stamp), fresh=True)
+            if purpose == "mdl_blockers" and trusted.get("holders", {}).get("status") not in ("ok", "not_needed"):
+                raise SessionRequestError("SESSIONS_LOCKS_UNAVAILABLE", "没有取得完整锁关系，未生成解锁语句；仍可在会话列表核对并选择连接")
+            current = {row["session_id"]: row for row in trusted["sessions"]}
+            verified, skipped = [], []
+            old_identity, identity = item.get("identity") or {}, trusted.get("identity") or {}
+            changed_node = any(old_identity.get(k) and old_identity[k] != identity.get(k) for k in ("server_id", "server_uuid", "hostname"))
+            for ident, seen in {row["session_id"]: row for row in sessions}.items():
+                row = current.get(ident)
+                reason = "节点身份已变化" if changed_node else "会话已结束或不在该节点" if row is None else ""
+                if not reason and not row["protected"]:
+                    fields = ("connection",) if mongo else ("user", "client", "client_endpoint", "thread_id")
+                    if any(seen.get(k) not in (None, "") and seen[k] != row.get(k) for k in fields):
+                        reason = "连接身份已变化"
+                    elif (purpose == "mdl_blockers" or seen.get("holder")) and not row.get("holder"):
+                        reason = "该连接已不再持锁阻塞"
+                    elif seen.get("holder") and seen.get("trx_started") and seen["trx_started"] != row.get("trx_started"):
+                        reason = "原持锁事务已结束"
+                if reason:
+                    if mongo:
+                        raise SessionRequestError("SESSIONS_CHANGED", f"会话 {ident}：{reason}，请刷新；未生成KILL")
+                    skipped.append({"session_id": ident, "reason": reason})
                 else:
-                    same = str(seen.get('user', row['user'])) == row['user'] and str(seen.get('client', row['client'])) == row['client']
-                if not same:
-                    raise SessionRequestError('SESSIONS_CHANGED', f"会话 {row['session_id']} 已不是你选中的那个连接，请刷新；未生成KILL")
-            sessions = verified
+                    verified.append(row)
+            label = {"node_id": node, **self._role(instance, node)}
             if mongo:
-                parts.append(build_mongo_kill_statements({"node_id": node, **self._role(instance, node)}, sessions, snapshot_us=snapshot_us,
-                                                         generated_us=generated_us))
-                continue
-            parts.append(build_kill_statements({'route_by_identity': True, 'hint_style': hint_style, "node_id": node, **self._role(instance, node)}, sessions, mode=mode, snapshot_us=snapshot_us,
-                                               generated_us=generated_us))
+                part = build_mongo_kill_statements(label, verified, snapshot_us=trusted["observed_at_us"], generated_us=generated_us)
+            else:
+                # No statements is a useful result: all selected connections may have finished naturally.
+                part = build_kill_statements({**label, "hint_style": hint_style}, verified, mode=mode,
+                                            snapshot_us=trusted["observed_at_us"], generated_us=generated_us) if verified else {
+                    **label, "text": "", "checks": [], "statements": [], "session_ids": [], "skipped": [],
+                    "snapshot_us": trusted["observed_at_us"], "hint": "", "mode": mode}
+                part["identity"] = identity
+            part["skipped"].extend(skipped)
+            parts.append(part)
         parts.sort(key=lambda part: (ROLE_ORDER.get(part["role"], 3), part["node_id"]))
-        if mongo:
-            mode = "killop"
-            result = combine_mongo_kill_statements(parts, generated_us=generated_us)
-        else:
-            result = combine_kill_statements(parts, mode=mode, generated_us=generated_us)
+        result = combine_mongo_kill_statements(parts, generated_us=generated_us) if mongo else combine_kill_statements(parts, mode=mode, generated_us=generated_us)
+        result["purpose"] = purpose
+        if not mongo:
+            for output, part in zip(result["nodes"], parts):
+                output["identity"] = part["identity"]
         LOGGER.info("session management: kill statements written instance=%s nodes=%s mode=%s sessions=%d skipped=%d (nothing was executed)",
                     instance, ",".join(part["node_id"] for part in parts), mode, len(result["session_ids"]), len(result["skipped"]))
         return result

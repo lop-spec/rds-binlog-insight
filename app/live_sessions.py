@@ -152,7 +152,7 @@ class LiveSessions:
         return self.view(instance_id, node_id, normalize_sessions)
 
     def view(self, instance_id: str, node_id: str, build: Callable[[dict[str, Any], int], dict[str, Any]], source: str = "auto",
-             max_age: float = 0.0) -> dict[str, Any]:
+             max_age: float = 0.0, *, fresh: bool = False) -> dict[str, Any]:
         """One node's snapshot shaped by ``build(data, now_us)``; the read and the cache are shared by every view.
 
         ``source`` is ``"auto"`` (the database when it is switched on for the instance, else DAS) or ``"das"``. With ``max_age`` a
@@ -162,13 +162,13 @@ class LiveSessions:
         key = (instance_id, node_id, mode)
         with self._node_lock((instance_id, node_id)):
             failed = self._failures.get(key)
-            if failed and self._clock() < failed[0]:
+            if not fresh and failed and self._clock() < failed[0]:
                 raise LiveSessionsError(failed[1], failed[2])
             hit = self._cache.get(key)
             now = self._clock()
-            fresh = bool(hit and now < hit[0])
-            stale_seconds = round(now - hit[2]) if hit and not fresh and max_age and now - hit[2] <= max_age else None
-            cached = fresh or stale_seconds is not None
+            cache_fresh = bool(not fresh and hit and now < hit[0])
+            stale_seconds = round(now - hit[2]) if not fresh and hit and not cache_fresh and max_age and now - hit[2] <= max_age else None
+            cached = cache_fresh or stale_seconds is not None
             if cached:
                 data = hit[1]
             else:

@@ -38,6 +38,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .session_locks import MDL_SQL, lock_data
+
 LOGGER = logging.getLogger(__name__)
 
 CONFIG_NAME = "session-direct.json"
@@ -50,18 +52,14 @@ DEFAULT_CONFIG: dict[str, Any] = {"enabled": False, "instances": {}, "cacheSecon
 INTERNAL_USERS = ("system user", "event_scheduler", "aliyun_root", "replicator", "rdsadmin", "rdsinternal", "rdsrepl")
 NODE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 HOST_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
-# One statement, one round trip: the thread list of the node, each thread's InnoDB transaction (if any), and who answered.
-# Our own thread is left out. Only a read-write transaction counts as one: InnoDB starts every transaction read only and
-# upgrades it on the first write or locking read, so a single autocommit SELECT, or a pooled application connection that ran
-# a SELECT after BEGIN and sits idle, holds nothing and is no transaction somebody forgot to commit. DAS does not report those
-# either (checked against it on a production instance: about ten such idle read-only transactions on the standbys, none in DAS).
+# Read-only transactions also hold transaction-duration MDL; never filter them out.
 SESSION_SQL = (
     "SELECT /*+ MAX_EXECUTION_TIME({max_ms}) */ @@server_id AS sid, @@read_only AS ro, "
     "p.ID, p.USER, p.HOST, p.DB, p.COMMAND, p.TIME, p.STATE, p.INFO, t.trx_id, "
-    "TIMESTAMPDIFF(SECOND, t.trx_started, NOW()) AS trx_s "
+    "TIMESTAMPDIFF(SECOND, t.trx_started, NOW()) AS trx_s, t.trx_started, t.trx_is_read_only, @@hostname, @@server_uuid "
     "FROM information_schema.PROCESSLIST p "
-    "LEFT JOIN information_schema.INNODB_TRX t ON t.trx_mysql_thread_id = p.ID AND t.trx_is_read_only = 0 "
-    "WHERE p.ID <> CONNECTION_ID() AND p.USER NOT IN ({users})"
+    "LEFT JOIN information_schema.INNODB_TRX t ON t.trx_mysql_thread_id = p.ID "
+    "WHERE p.ID <> CONNECTION_ID() AND (p.USER NOT IN ({users}) OR p.STATE LIKE '%%metadata lock%%')"
 )
 MAX_EXCLUDED = 50
 
@@ -132,10 +130,11 @@ def build_data(rows: list[tuple], wall_s: float) -> tuple[dict[str, Any], int, i
     """The DAS-shaped ``Data`` of one node from the statement's rows, with the answering ``server_id`` and ``read_only``."""
     sessions = []
     server_id = read_only = -1
-    for sid, ro, ident, user, host, database, command, seconds, state, info, trx_id, trx_s in rows:
+    for sid, ro, ident, user, host, database, command, seconds, state, info, trx_id, trx_s, trx_started, trx_ro, hostname, uuid in rows:
         server_id, read_only = int(sid), int(ro)
         item = {"SessionId": int(ident), "User": str(user or ""), "Client": _client(host), "DbName": str(database or ""),
-                "Command": str(command or ""), "State": str(state or ""), "Time": _seconds(seconds), "SqlText": str(info or "")}
+                "Command": str(command or ""), "State": str(state or ""), "Time": _seconds(seconds), "SqlText": str(info or ""),
+                "ClientEndpoint": str(host or ""), "TrxStarted": str(trx_started or ""), "TrxReadOnly": bool(trx_ro)}
         if trx_id is not None:
             item["TrxId"] = str(trx_id)
             item["TrxDuration"] = _seconds(trx_s)
@@ -241,6 +240,15 @@ class DirectSessionReader:
             with connection.cursor() as cursor:
                 cursor.execute(sql, users)                       # the account names are bound parameters, never part of the text
                 rows = list(cursor.fetchall())
+                evidence = {"status": "not_needed", "locks": []}
+                if any("metadata lock" in str(row[8] or "").lower() for row in rows):
+                    try:
+                        cursor.execute(hint + MDL_SQL.format(max_ms=int(config["maxExecutionMs"])))
+                        evidence = lock_data(list(cursor.fetchall()), int(rows[0][0]), str(rows[0][-2]))
+                    except ValueError as exc:
+                        raise DirectSessionError("direct_wrong_node", str(exc)) from exc
+                    except Exception as exc:
+                        evidence = {"status": "unavailable", "locks": [], "message": f"锁关系读取失败：{str(exc)[:200]}"}
         except Exception as exc:  # noqa: BLE001
             if tuple(getattr(exc, "args", ())[:1]) == (1227,):           # ER_SPECIFIC_ACCESS_DENIED_ERROR: no PROCESS privilege
                 raise DirectSessionError("direct_no_process_privilege", "只读账号缺少 PROCESS 权限，看不到其他会话（需 DBA 执行 GRANT PROCESS）") from exc
@@ -265,5 +273,18 @@ class DirectSessionReader:
                 self._owner.pop((instance_id, previous), None)
             self._owner[(instance_id, server_id)] = node_id
             self._answered[(instance_id, node_id)] = server_id
-        data["Direct"] = {"server_id": server_id, "read_only": read_only, "elapsed_ms": round((finished - started) * 1000, 1)}
+        # Include relevant internal waiters/owners (and only those) if they were excluded from the ordinary list.
+        known = {s["SessionId"]: s for s in data["SessionData"]["SessionList"]}
+        for lock in evidence.get("locks", []):
+            if lock["session_id"] not in known:
+                known[lock["session_id"]] = {"SessionId": lock["session_id"], "User": lock["user"], "Client": lock["client"],
+                    "DbName": lock["database"], "Command": lock["command"], "State": lock["state"], "Time": lock["seconds"], "SqlText": lock["sql"]}
+        for item in known.values():
+            if item["User"] in users:
+                item["ProtectedReason"] = "云内部账号"
+        data["SessionData"]["SessionList"] = list(known.values())
+        data["SessionData"]["TotalSessionCount"] = len(known)
+        data["MetadataLocks"] = evidence
+        data["Direct"] = {"server_id": server_id, "read_only": read_only, "hostname": str(rows[0][-2]), "server_uuid": str(rows[0][-1]),
+                          "endpoint": f"{host}:{port}", "elapsed_ms": round((finished - started) * 1000, 1)}
         return data

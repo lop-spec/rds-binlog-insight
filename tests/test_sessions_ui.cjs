@@ -39,7 +39,7 @@ const node = (id, role, sessions, extra = {}) => ({node_id: id, role, zone: 'cn-
     client: [{key: '10.0.0.1', total: 900, active: 4, abnormal: 1}, {key: '10.0.0.9', total: 270, active: 3, abnormal: 1}],
     database: [{key: 'shop', total: 1000, active: 5, abnormal: 1}, {key: 'dw', total: 170, active: 2, abnormal: 1}], more: {}},
   sessions, ...extra});
-const idle = row(312, {command: 'Sleep', seconds: 905, trx_id: '9', trx_seconds: 905, active: true, kinds: ['long_trx', 'idle_trx'], holder: true, holder_basis: 'transaction'});
+const idle = row(312, {command: 'Sleep', seconds: 905, trx_id: '9', trx_seconds: 905, active: true, kinds: ['long_trx', 'idle_trx'], holder: true, holder_basis: 'metadata_locks', blocking: [{schema:'shop', table:'products', waiting_session_id:99}], thread_id:312, client_endpoint:'10.0.0.1:51000', trx_started:'2026-01-01 00:00:00'});
 const slow = row(44, {user: 'etl', client: '10.0.0.9', database: 'dw', command: 'Query', state: 'executing', seconds: 70, sql: 'SELECT * FROM big', sql_chars: 17, active: true, running: true, kinds: ['long_running']});
 const repl = row(9, {user: 'repl', command: 'Binlog Dump GTID', seconds: 99999, protected: '复制线程（Binlog Dump）'});
 const quiet = row(7, {seconds: 3});
@@ -80,15 +80,15 @@ test('the summary adds the nodes up and names each abnormal kind; a failed node 
 test('sessions waiting for a lock are called out per node with the oldest wait; a quiet node shows nothing', () => {
   const {run, c} = context();
   const data = payload();
-  data.nodes[1].holders = {waiters: 16, oldest_wait_s: 4077, candidates: 1};
+  data.nodes[1].holders = {waiters: 16, oldest_wait_s: 4077, candidates: 0, confirmed: 1, status: "ok"};
   c.data = data;
   const out = run('sessionHolderHtml(data)');
-  assert.match(out, /有会话在等锁/);
-  assert.match(out, /16 个会话在等锁，最久已等 <strong>1 小时 8 分<\/strong>/);
-  assert.match(out, /列表里标了「疑似持锁」/);
-  assert.match(out, /先杀持锁者，不是等待者/);
+  assert.match(out, /先解除持锁阻塞/);
+  assert.match(out, /16 个等待，最长 1 小时 8 分/);
+  assert.match(out, /已证实 1 个持锁连接/);
+  assert.match(out, /复制线程和排队查询不是应优先结束的连接/);
   data.nodes[1].holders = {waiters: 3, oldest_wait_s: 90, candidates: 0};
-  assert.match(run('sessionHolderHtml(data)'), /持锁者可能已结束或不在这个节点上/);
+  assert.match(run('sessionHolderHtml(data)'), /不按时长猜持锁者/);
   data.nodes[1].holders = {waiters: 0, oldest_wait_s: 0, candidates: 0};
   assert.equal(run('sessionHolderHtml(data)'), '');
 });
@@ -138,8 +138,8 @@ test('rows show the reasons, escape what the server sent, and a protected sessio
   assert.doesNotMatch(out, /<img onerror|<script>x/);
   assert.match(out, /&lt;img onerror=alert\(1\)&gt;/);
   assert.match(out, /chip warn" title="语句执行超过阈值（默认 30 秒）">语句运行过久/);
-  assert.match(out, /chip session-holder"[^>]*>疑似持锁/);
-  assert.match(out, /title="[^"]*未结束的事务[^"]*">疑似持锁/);
+  assert.match(out, /chip session-holder"[^>]*>已证实持锁/);
+  assert.match(out, /持锁表：shop.products/);
   assert.match(out, /<input type="checkbox" data-session-pick="rn-primary00000001:9" aria-label="选择会话 9" disabled title="复制线程（Binlog Dump）：不生成 KILL 语句">/);
   assert.match(out, /受保护/);
   assert.doesNotMatch(out, /data-session-pick="rn-secondary0000b:312" aria-label="选择会话 312" disabled/);
@@ -248,7 +248,7 @@ test('KILL statements: one request for every node with what the page showed, eac
   };
   const {run, c, calls, nodes, toasts} = context({api: async (url, options) => written(url, options)});
   c.data = payload();
-  c.data.nodes[1].holders = {waiters: 16, oldest_wait_s: 4077, candidates: 1};            // sessions wait for a lock on the standby only
+  c.data.nodes[1].holders = {waiters: 16, oldest_wait_s: 4077, candidates: 0, confirmed: 1, status: "ok"};            // sessions wait for a lock on the standby only
   // on the all tab every pick is on screen; a pick the page does not show is not sent (see the picks tests above)
   run('sessionsState.data = data; sessionsState.tab = "all"; sessionsState.selected = new Set(["rn-primary00000001:44", "rn-primary00000001:9", "rn-secondary0000b:312"])');
   await run('generateSessionKill()');
@@ -257,7 +257,7 @@ test('KILL statements: one request for every node with what the page showed, eac
   assert.equal(url, '/api/sessions/kill-statements');
   assert.equal(options.method, 'POST');
   const body = JSON.parse(options.body);
-  assert.deepEqual(Object.keys(body).sort(), ['instance', 'mode', 'nodes']);
+  assert.deepEqual(Object.keys(body).sort(), ['instance', 'mode', 'nodes', 'purpose']);
   assert.equal(body.instance, 'rm-x');
   assert.equal(body.mode, 'connection');
   const primary = body.nodes.find((n) => n.node_id === 'rn-primary00000001'), standby = body.nodes.find((n) => n.node_id === 'rn-secondary0000b');
@@ -266,14 +266,14 @@ test('KILL statements: one request for every node with what the page showed, eac
   assert.equal('lock_waiters' in primary || 'lock_waiters' in standby, false);             // no lock check is written any more: nothing to decide
   assert.deepEqual(primary.sessions.map((s) => s.session_id).sort((a, b) => a - b), [9, 44]);
   assert.deepEqual(standby.sessions.map((s) => s.session_id), [312]);
-  assert.deepEqual(Object.keys(primary.sessions[0]).sort(), ['client', 'command', 'database', 'kinds', 'seconds', 'session_id', 'trx_seconds', 'user']);
+  assert.deepEqual(Object.keys(primary.sessions[0]).sort(), ['client', 'command', 'database', 'holder', 'kinds', 'seconds', 'session_id', 'trx_seconds', 'user']);
   assert.equal(nodes.drawerShown, true);
   const html = nodes['#detail-body'].innerHTML;
   assert.equal(nodes['#detail-title'].textContent, 'KILL 语句');
-  assert.match(html, /只生成 KILL 语句，不执行，没有别的 SQL。所有节点的语句合在一起/);
+  assert.match(html, /只生成 KILL 语句，不执行，没有别的 SQL。每条带节点定位/);
   assert.doesNotMatch(html, /检查语句|核对语句|先跑|ro<\/code>|schema_table_lock_waits/);       // the text is KILL only, so the page does not send anyone to run a check first
   assert.match(html, /含<strong>主节点<\/strong>的会话：杀错会话会直接影响线上写入/);
-  assert.match(html, /跳过 1 个受保护会话：9（复制线程（Binlog Dump））/);
+  assert.match(html, /跳过 1 个已变化或受保护会话：9（复制线程（Binlog Dump））/);
   assert.match(html, /节点 rn-secondary0000b 的 ID 不能写进 Hint/);                         // only the node whose answer had no hint
   assert.doesNotMatch(html, /节点 rn-primary00000001 的 ID/);
   assert.equal(html.match(/<textarea class="session-kill-text"/g).length, 1);            // one text and one copy button, whatever the nodes
@@ -291,7 +291,7 @@ test('KILL statements: one request for every node with what the page showed, eac
   // copy: the clipboard gets exactly the generated text
   let copied = '';
   c.navigator = {clipboard: {writeText: async (text) => { copied = text; }}};
-  run('copySessionKill()');
+  await run('copySessionKill()');
   assert.match(copied, /^-- query\n(KILL \d+;\n)+-- <b>x<\/b>\n$/);
   assert.deepEqual(copied.split('\n').filter((line) => line.startsWith('KILL ')).sort(), ['KILL 312;', 'KILL 44;', 'KILL 9;']);
   await new Promise((resolve) => setImmediate(resolve));
@@ -343,7 +343,7 @@ test('the KILL drawer is outside the sessions view, so its copy button and mode 
   assert.equal(calls.length, before + 1);
 });
 
-test('a KILL / KILL QUERY switch the server refuses (an old snapshot) leaves the mode and the text as they were', async () => {
+test('a KILL / KILL QUERY switch the server refuses (an old snapshot) clears the old KILL text when revalidation fails', async () => {
   let refuse = false;
   const answer = {text: '/*FORCE_NODE=x*/ KILL 312;\n', checks: [], statements: ['/*FORCE_NODE=x*/ KILL 312;'], mode: 'connection', session_ids: [312], generated_us: SNAP,
     nodes: [{node_id: 'rn-secondary0000b', role: 'secondary', zone: 'cn-example-b', hint: 'FORCE_NODE=x', snapshot_us: SNAP, session_ids: [312], statements: ['k'], skipped: []}], skipped: []};
@@ -358,7 +358,8 @@ test('a KILL / KILL QUERY switch the server refuses (an old snapshot) leaves the
   refuse = true;
   await assert.rejects(run('regenerateSessionKill("query")'), /快照已过期/);
   assert.equal(run('sessionsState.killMode'), 'connection');
-  assert.match(nodes['#detail-body'].innerHTML, /data-session-killmode="connection" class="is-active"/);
+  assert.match(nodes['#detail-body'].innerHTML, /旧语句已清除/);
+  assert.equal(run('sessionsState.kill'), null);
 });
 
 test('the sessions view no longer handles the drawer buttons a second time', async () => {
@@ -471,7 +472,7 @@ test('history: coverage per node with a warning for a thin one, rows with their 
     retention: {interval_seconds: 60, nodes: []}, nodes: [{node_id: 'rn-primary00000001', role: 'primary', zone: 'cn-example-a'}, {node_id: 'rn-secondary0000b', role: 'secondary', zone: 'cn-example-b'}],
     coverage: [{node_id: 'rn-primary00000001', snapshots: 59, first_us: SNAP, last_us: SNAP + hour, most_abnormal: 3}, {node_id: 'rn-secondary0000b', snapshots: 10, first_us: SNAP, last_us: SNAP + 600_000_000, most_abnormal: 1}],
     sessions: [{node_id: 'rn-secondary0000b', session_id: 312, first_us: SNAP + 60_000_000, last_us: SNAP + 3_600_000_000, seen: 60, user: 'app', client: '10.0.0.1', database: 'shop',
-      command: 'Sleep', state: '', max_seconds: 3600, max_trx_seconds: 3700, kinds: ['long_trx', 'idle_trx'], holder: true, holder_basis: 'transaction', sql: ''}]};
+      command: 'Sleep', state: '', max_seconds: 3600, max_trx_seconds: 3700, kinds: ['long_trx', 'idle_trx'], holder: true, holder_basis: 'metadata_locks', blocking: [{schema:'shop', table:'products', waiting_session_id:99}], thread_id:312, client_endpoint:'10.0.0.1:51000', trx_started:'2026-01-01 00:00:00', sql: ''}]};
   c.data = data;
   const out = run('sessionHistoryHtml(data)');
   assert.match(out, /59 次快照（这个窗口里应有约 60 次）/);

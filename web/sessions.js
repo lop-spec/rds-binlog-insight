@@ -1,15 +1,12 @@
 "use strict";
 
-/* 会话管理（RDS）：对齐阿里云 DAS 的会话管理——实例会话（异常 / 运行中 / 总数 / 最长运行）、会话统计（按用户 / 来源 / 数据库）、
-   会话列表、三类异常会话（语句运行超过 30 秒、事务超过 30 秒、事务开启后 10 秒没再执行语句）；另加一项 DAS 没有的：有会话在等锁时，
-   按快照推断「疑似持锁」的会话。实时部分每次点刷新才读（RDS 直连库读 information_schema、MongoDB 直连成员读 $currentOp，失败回落 DAS）；历史部分是服务后台每分钟留存的异常会话。
-   「结束会话」换成 KILL 语句：服务没有能 kill 的账号，所以本页只生成 KILL 语句（每条带路由 Hint，没有别的 SQL）让你执行，自己不执行任何 kill。
-   MongoDB（dds- 实例）共用这一页：每个成员一份（直连成员的 $currentOp；隐藏成员没有地址，读 DAS GetMongoDBCurrentOp），一行是一个操作（opid），
-   异常只有「操作运行过久」；结束会话换成每个成员一段只有 killOp 语句的 mongosh 文本，要直连该成员执行。 */
+/* Session management reads all open transactions, including idle read-only transactions.
+   Metadata lock owners are proven from the node's lock table. KILL text is revalidated, never executed here. */
 
-const SESSION_KIND_LABEL = { long_running: "语句运行过久", lock_wait: "等待锁", long_trx: "事务过长", idle_trx: "未提交事务" };
+const SESSION_KIND_LABEL = { mdl_blocker: "持锁阻塞", long_running: "语句运行过久", lock_wait: "等待锁", long_trx: "事务过长", idle_trx: "未提交事务" };
 const MONGO_KIND_LABEL = { long_running: "操作运行过久" };
 const SESSION_KIND_HINT = {
+  mdl_blocker: "锁明细证实：此连接持有冲突的表结构锁，正在阻塞其他连接",
   long_running: "语句执行超过阈值（默认 30 秒）",
   lock_wait: "状态是在等元数据锁 / 全局读锁等，且超过阈值",
   long_trx: "事务持续超过阈值（默认 30 秒）",
@@ -42,6 +39,7 @@ const sessionsState = {
   expanded: new Set(),
   killMode: "connection",
   kill: null,
+  killRequest: null,
   sqlDetail: null,
   mongo: [],
 };
@@ -92,9 +90,11 @@ function sessionNodeChip(node) {
 
 function sessionKindChips(row) {
   const chips = (row.kinds || []).map((kind) => `<span class="chip warn" title="${escapeHtml(sessionsMongoView() ? "操作已运行超过阈值（默认 30 秒）" : SESSION_KIND_HINT[kind] || "")}">${escapeHtml(sessionKindLabel(kind))}</span>`);
-  if (row.holder) {
-    const basis = row.holder_basis === "statement" ? "运行中的语句" : "未结束的事务";
-    chips.push(`<span class="chip session-holder" title="有会话在等锁，这个会话的${basis}比最久的等待者更早开始，可能是持锁者；只是按快照推断，不是确证">疑似持锁</span>`);
+  if (row.holder && row.holder_basis === "metadata_locks") {
+    const objects = [...new Set((row.blocking || []).map(b => `${b.schema}.${b.table}`))].join("、");
+    chips.push(`<span class="chip session-holder" title="${escapeHtml(objects)}：已授予的锁正在阻塞其他连接">已证实持锁</span>`);
+  } else if (row.holder) {
+    chips.push('<span class="chip" title="旧版历史的时长推断，不是锁关系证据">历史候选</span>');
   }
   if (row.protected) chips.push(`<span class="chip" title="${escapeHtml(row.protected)}：不生成 ${sessionsMongoView() ? "killOp" : "KILL"} 语句">受保护</span>`);
   return chips.join(" ");
@@ -187,16 +187,19 @@ function sessionSummaryHtml(data) {
 }
 
 function sessionHolderHtml(data) {
-  const lines = (data?.nodes || []).filter((node) => node.status === "ok" && node.holders?.waiters).map((node) => {
-    const holders = node.holders;
-    return `<li>${sessionNodeChip(node)}：${humanCount(holders.waiters)} 个会话在等锁，最久已等 <strong>${escapeHtml(sessionSeconds(holders.oldest_wait_s))}</strong>；`
-      + (holders.candidates ? `快照里有 ${humanCount(holders.candidates)} 个会话比最久的等待者更早开始，列表里标了「疑似持锁」。` : "快照里没有比最久等待者更早开始的事务或语句，持锁者可能已结束或不在这个节点上。")
-      + "</li>";
+  const nodes = (data?.nodes || []).filter(n => n.status === "ok" && n.holders?.waiters);
+  if (!nodes.length) return "";
+  const lines = nodes.map(node => {
+    const h = node.holders;
+    const detail = h.status === "ok" ? `已证实 ${humanCount(h.confirmed || 0)} 个持锁连接。`
+      : `锁关系${h.status === "partial" ? "不完整" : "未取得"}，不按时长猜持锁者。`;
+    return `<li>${sessionNodeChip(node)}：${humanCount(h.waiters)} 个等待，最长 ${escapeHtml(sessionSeconds(h.oldest_wait_s))}；${detail}</li>`;
   });
-  if (!lines.length) return "";
-  return `<div class="notice warning compact-notice session-holders"><svg viewBox="0 0 24 24"><path d="M12 3 2 21h20L12 3Z"/><path d="M12 9v5M12 18h.01"/></svg><div><strong>有会话在等锁</strong>
+  const roots = sessionRows(data).filter(r => r.holder && r.holder_basis === "metadata_locks" && !r.protected);
+  return `<div class="notice warning compact-notice session-holders"><div><strong>先解除持锁阻塞</strong>
     <ul class="session-holder-list">${lines.join("")}</ul>
-    <span>推断只用快照里的时长：持有元数据锁的会话一定早于最久的等待者。要确切知道是谁，得在节点上查 performance_schema 的 metadata_locks（本页不生成查询语句）。先杀持锁者，不是等待者。</span></div></div>`;
+    <span>空闲读事务也会占锁；复制线程和排队查询不是应优先结束的连接。</span>
+    ${roots.length ? `<button type="button" class="button primary compact" data-session-unblock title="重新核对真实持锁者，只生成 KILL CONNECTION，不执行">生成解锁语句（${humanCount(roots.length)}）</button>` : ""}</div></div>`;
 }
 
 function sessionStatsHtml(data) {
@@ -269,6 +272,8 @@ function sessionRowHtml(row) {
   const picked = sessionsState.selected.has(key);
   const flagged = (row.kinds || []).length > 0 || row.holder;
   const sql = String(row.sql || "");
+  const held = [...new Set((row.blocking || []).map(b => `${b.schema}.${b.table}`))];
+  const lockDetail = held.length ? `<div class="analytics-note">持锁表：${held.map(escapeHtml).join("、")}<br>阻塞连接：${[...new Set(row.blocking.map(b => b.waiting_session_id))].map(escapeHtml).join("、")}</div>` : "";
   const open = sessionsState.expanded.has(key);
   const shown = open ? sql : sql.replace(/\s+/g, " ").slice(0, 120);
   const more = sql.length > 120 || row.sql_chars > sql.length;
@@ -283,7 +288,7 @@ function sessionRowHtml(row) {
     <td>${escapeHtml(row.command)}${row.state ? `<br><span class="muted">${escapeHtml(row.state)}</span>` : ""}</td>
     <td>${escapeHtml(sessionSeconds(row.seconds))}</td>${trx}
     <td>${sessionKindChips(row) || '<span class="muted">—</span>'}</td>
-    <td class="session-sql">${sql ? `<button type="button" class="slow-sql-link" data-session-sql="${escapeHtml(key)}" title="${more || open ? "点击展开 / 收起" : ""}"><code class="sql-cell${open ? " is-open" : ""}">${escapeHtml(shown)}</code></button><button type="button" class="button ghost compact" data-session-show-sql="${escapeHtml(key)}" title="查看及复制上游原文">原文</button>${sessionSqlWarning(row) ? `<span class="chip warn">${escapeHtml(sessionSqlWarning(row))}</span>` : ""}` : '<span class="muted">—</span>'}</td>
+    <td class="session-sql">${sql ? `<button type="button" class="slow-sql-link" data-session-sql="${escapeHtml(key)}" title="${more || open ? "点击展开 / 收起" : ""}"><code class="sql-cell${open ? " is-open" : ""}">${escapeHtml(shown)}</code></button><button type="button" class="button ghost compact" data-session-show-sql="${escapeHtml(key)}" title="查看及复制上游原文">原文</button>${sessionSqlWarning(row) ? `<span class="chip warn">${escapeHtml(sessionSqlWarning(row))}</span>` : ""}` : `<span class="muted">${row.holder ? '空闲事务仍占锁' : '—'}</span>`}${lockDetail}</td>
   </tr>`;
 }
 
@@ -599,8 +604,8 @@ function sessionSelectedRows() {
   return sessionPage().rows.filter((row) => wanted.has(sessionKey(row)));
 }
 
-async function generateSessionKill() {
-  const rows = sessionSelectedRows();
+async function generateSessionKill(purpose = "selected") {
+  const rows = purpose === "mdl_blockers" ? sessionRows(sessionsState.data).filter(r => r.holder && r.holder_basis === "metadata_locks" && !r.protected) : sessionSelectedRows();
   if (!rows.length) throw new Error("请先勾选要结束的会话");
   const instance = sessionsState.data.instance_id;
   const byNode = new Map();
@@ -609,13 +614,26 @@ async function generateSessionKill() {
   const nodes = [...byNode].map(([nodeId, picked]) => {
     const node = sessionsState.data.nodes.find((item) => item.node_id === nodeId);
     return {
-      node_id: nodeId, snapshot_us: node.observed_at_us,
+      node_id: nodeId, snapshot_us: node.observed_at_us, identity: node.identity,
       sessions: picked.map((row) => ({ session_id: row.session_id, user: row.user, client: row.client, database: row.database, command: row.command,
-        seconds: row.seconds, trx_seconds: row.trx_seconds, kinds: row.kinds, ...(row.connection ? { connection: row.connection, command_name: row.command_name } : {}) })),
+        seconds: row.seconds, trx_seconds: row.trx_seconds, kinds: row.kinds, holder: row.holder, thread_id: row.thread_id, client_endpoint: row.client_endpoint, trx_started: row.trx_started, ...(row.connection ? { connection: row.connection, command_name: row.command_name } : {}) })),
     };
   });
-  sessionsState.kill = await api("/api/sessions/kill-statements", { method: "POST", body: JSON.stringify({ instance, mode: sessionsState.killMode, nodes }) });
-  showSessionKill();
+  sessionsState.killRequest = { instance, mode: purpose === "mdl_blockers" ? "connection" : sessionsState.killMode, purpose, nodes };
+  await refreshSessionKill();
+}
+
+async function refreshSessionKill() {
+  sessionsState.kill = null;
+  if ($("#detail-body")) $("#detail-body").innerHTML = '<p class="analytics-note">正在重新核对连接和锁关系…</p>';
+  try {
+    sessionsState.kill = await api("/api/sessions/kill-statements", { method: "POST", body: JSON.stringify(sessionsState.killRequest) });
+    sessionsState.killMode = sessionsState.kill.mode || sessionsState.killMode;
+    showSessionKill();
+  } catch (error) {
+    if ($("#detail-body")) $("#detail-body").innerHTML = `<p class="analytics-note">${escapeHtml(error.message)}。旧语句已清除。</p>`;
+    throw error;
+  }
 }
 
 // MongoDB：每个成员一段，各自直连该成员执行（opid 只在本成员有效），每段一个复制按钮
@@ -635,17 +653,17 @@ function sessionKillHtml() {
   const mode = sessionsState.killMode;
   const item = sessionsState.kill;
   if (item.engine === "mongo") return mongoKillHtml(item);
-  const modes = `<div class="segmented" id="sessions-kill-mode"><button type="button" data-session-killmode="connection" class="${mode === "connection" ? "is-active" : ""}" title="KILL：结束连接并回滚它没提交的事务">KILL（结束会话）</button><button type="button" data-session-killmode="query" class="${mode === "query" ? "is-active" : ""}" title="KILL QUERY：只终止当前语句，连接和事务还在，对空闲事务无效">KILL QUERY（只终止语句）</button></div>`;
+  const modes = item.purpose === "mdl_blockers" ? '<p class="analytics-note">解锁使用 KILL CONNECTION，不能改成只终止语句。</p>' : `<div class="segmented" id="sessions-kill-mode"><button type="button" data-session-killmode="connection" class="${mode === "connection" ? "is-active" : ""}" title="KILL CONNECTION：断开连接，结束未提交事务并释放锁">结束连接</button><button type="button" data-session-killmode="query" class="${mode === "query" ? "is-active" : ""}" title="KILL QUERY：只终止当前语句，连接和事务还在，对空闲事务无效">终止语句</button></div>`;
   const nodes = item.nodes || [];
   const warn = nodes.some((node) => node.role === "primary") ? '<p class="session-kill-warn">含<strong>主节点</strong>的会话：杀错会话会直接影响线上写入，执行前请再核对一遍会话号。</p>' : "";
   const unrouted = nodes.filter((node) => node.hint === "");
   const unroutedNote = unrouted.length ? `<p class="session-kill-warn">节点 ${escapeHtml(unrouted.map((node) => node.node_id).join("、"))} 的 ID 不能写进 Hint：它的语句请直连该节点执行。</p>` : "";
-  const skipped = (item.skipped || []).length ? `<p class="analytics-note">跳过 ${humanCount(item.skipped.length)} 个受保护会话：${escapeHtml(item.skipped.map((row) => `${row.session_id}（${row.reason}）`).join("、"))}。</p>` : "";
-  const chips = nodes.map((node) => `<span class="session-kill-node">${sessionNodeChip(node)}<span class="muted">${humanCount(node.statements.length)} 条 · 快照 ${escapeHtml(sessionTimeText(node.snapshot_us))}</span></span>`).join("");
-  return `<p class="analytics-note">只生成 KILL 语句，不执行，没有别的 SQL。所有节点的语句合在一起，每条自带该节点的路由 Hint，在同一个读写分离（代理）地址的连接上按顺序执行就行（主地址上 Hint 只是注释）。</p>
+  const skipped = (item.skipped || []).length ? `<p class="analytics-note">跳过 ${humanCount(item.skipped.length)} 个已变化或受保护会话：${escapeHtml(item.skipped.map((row) => `${row.session_id}（${row.reason}）`).join("、"))}。</p>` : "";
+  const chips = nodes.map((node) => `<span class="session-kill-node">${sessionNodeChip(node)}<span class="muted">${humanCount(node.statements.length)} 条 · 快照 ${escapeHtml(sessionTimeText(node.snapshot_us))}${node.identity?.endpoint ? ` · 读取地址 ${escapeHtml(node.identity.endpoint)}` : ""}</span></span>`).join("");
+  return `<p class="analytics-note">只生成 KILL 语句，不执行，没有别的 SQL。每条带节点定位，须在该实例的代理连接执行，不能在主库直连地址执行；DBX连接名称不代表实际地址。保留注释（mysql命令行加 -c）。生成和复制都重新核对，连接随后自行结束仍可能失效。</p>
     ${modes}<section class="detail-block">${warn}${unroutedNote}<div class="session-kill-nodes">${chips}</div>
       <textarea class="session-kill-text" readonly rows="${Math.min(32, Math.max(8, String(item.text).split("\n").length + 1))}" spellcheck="false" aria-label="KILL 语句">${escapeHtml(item.text)}</textarea>
-      <div class="session-kill-actions"><button type="button" class="button primary compact" data-session-copy${item.statements.length ? "" : " disabled"}>复制语句</button>
+      <div class="session-kill-actions"><button type="button" class="button primary compact" data-session-copy${item.statements.length ? "" : " disabled"}>核对并复制</button>
       <span class="muted">${humanCount(item.statements.length)} 条 KILL · ${humanCount(nodes.length)} 个节点</span></div>${skipped}</section>`;
 }
 
@@ -662,8 +680,13 @@ async function regenerateSessionKill(mode) {
 }
 
 async function copySessionKill(index = "") {
-  const item = sessionsState.kill;
+  let item = sessionsState.kill;
   if (!item) return;
+  if (item.engine !== "mongo" && sessionsState.killRequest) {
+    await refreshSessionKill();
+    item = sessionsState.kill;
+    if (!item.statements.length) { toast("所选连接已结束或解除阻塞，没有需要复制的语句", "info"); return; }
+  }
   const block = item.engine === "mongo" ? (item.nodes || []).filter((node) => node.text)[Number(index) || 0] : null;
   const text = block ? block.text : item.text;
   const areas = $$("#detail-body textarea.session-kill-text");
@@ -738,6 +761,7 @@ function sessionsClick(event) {
   const page = find("[data-session-page]");
   if (page) { sessionsState.page = Math.max(0, sessionsState.page + Number(page.dataset.sessionPage)); renderSessionsList(); return; }
   if (find("[data-session-export]")) { exportActiveSessions(); return; }
+  if (find("[data-session-unblock]")) { generateSessionKill("mdl_blockers").catch(error => toast(error.message, "error", 6000)); return; }
   if (find("[data-session-kill]")) { generateSessionKill().catch((error) => toast(error.message, "error", 6000)); return; }
   const around = find("[data-session-around]");
   if (around) {
@@ -754,7 +778,7 @@ function sessionsDrawerClick(event) {
   const killMode = find("[data-session-killmode]");
   if (killMode) { regenerateSessionKill(killMode.dataset.sessionKillmode).catch((error) => toast(error.message, "error", 6000)); return; }
   const copy = find("[data-session-copy]");
-  if (copy) copySessionKill(copy.dataset.sessionCopy);
+  if (copy) copySessionKill(copy.dataset.sessionCopy).catch(error => toast(error.message, "error", 6000));
 }
 
 function sessionsChange(event) {

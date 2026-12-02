@@ -18,8 +18,8 @@ ROLES = {"rn-p": {"role": "primary", "zone": "cn-a"}, "rn-a": {"role": "secondar
 CONFIG = {"enabled": True, "instances": {"rm-x": {"primaryHost": PRIMARY_HOST}}}
 
 
-def row(ident, user="app", host="10.0.0.1:51000", db="shop", command="Sleep", seconds=3, state="", info=None, trx_id=None, trx_s=None, sid=11, ro=1):
-    return (sid, ro, ident, user, host, db, command, seconds, state, info, trx_id, trx_s)
+def row(ident, user="app", host="10.0.0.1:51000", db="shop", command="Sleep", seconds=3, state="", info=None, trx_id=None, trx_s=None, sid=11, ro=1, trx_ro=1):
+    return (sid, ro, ident, user, host, db, command, seconds, state, info, trx_id, trx_s, "2026-01-01 00:00:00" if trx_id is not None else None, trx_ro if trx_id is not None else None, "node-host", "node-uuid")
 
 
 class FakeCursor:
@@ -111,7 +111,7 @@ class StatementTests(DirectReaderCase):
         self.assertEqual(len(connection.statements), 1)                       # one statement, one round trip
         sql = connection.statements[0]
         self.assertTrue(sql.startswith("/*FORCE_NODE='rn-a'*/ SELECT /*+ MAX_EXECUTION_TIME(5000) */ "))
-        for part in ("information_schema.PROCESSLIST", "information_schema.INNODB_TRX", "t.trx_is_read_only = 0", "p.ID <> CONNECTION_ID()", "@@read_only", "@@server_id"):
+        for part in ("information_schema.PROCESSLIST", "information_schema.INNODB_TRX", "p.ID <> CONNECTION_ID()", "@@read_only", "@@server_id"):
             self.assertIn(part, sql)
         arguments = connection.arguments[0]
         self.assertEqual(arguments, list(INTERNAL_USERS))                       # the platform accounts are bound parameters
@@ -159,6 +159,7 @@ class StatementTests(DirectReaderCase):
         self.assertEqual(server.kwargs[0]["host"], PRIMARY_HOST)
         self.assertTrue(server.connections[0].statements[0].startswith("SELECT /*+ MAX_EXECUTION_TIME(5000) */ "))
         self.assertEqual(data["Direct"]["read_only"], 0)
+        self.assertEqual(data["Direct"]["hostname"], "node-host")
 
     def test_the_answer_has_the_shape_of_a_das_snapshot_and_the_session_view_reads_it(self):
         rows = [row(44, user="etl", host="10.0.0.9:51234", db=None, command="Query", seconds=70, state="executing", info="SELECT * FROM big"),
@@ -169,7 +170,7 @@ class StatementTests(DirectReaderCase):
         self.assertEqual((snapshot["TotalSessionCount"], snapshot["TimeStamp"]), (3, 1_790_000_000_000))
         first, second, third = snapshot["SessionList"]
         self.assertEqual(first, {"SessionId": 44, "User": "etl", "Client": "10.0.0.9", "DbName": "", "Command": "Query", "State": "executing",
-                                 "Time": 70, "SqlText": "SELECT * FROM big"})          # no transaction fields for a session in none
+                                 "Time": 70, "SqlText": "SELECT * FROM big", "ClientEndpoint": "10.0.0.9:51234", "TrxStarted": "", "TrxReadOnly": False})          # no transaction fields for a session in none
         self.assertEqual((second["TrxId"], second["TrxDuration"], second["SqlText"]), ("99", 905, ""))
         self.assertEqual(third["Client"], "localhost")
         view = build_session_view(data, 5)

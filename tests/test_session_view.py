@@ -2,7 +2,7 @@
 import unittest
 from datetime import UTC, datetime
 
-from app.session_view import (DEFAULT_THRESHOLDS, HOLDER_LIMIT, LIST_ACTIVE_LIMIT, MAX_KILL_SESSIONS, build_kill_statements, combine_kill_statements,
+from app.session_view import (DEFAULT_THRESHOLDS, LIST_ACTIVE_LIMIT, MAX_KILL_SESSIONS, build_kill_statements, combine_kill_statements,
                               build_session_view, is_lock_wait, parse_thresholds, protected_reason, route_hint)
 
 MDL = "Waiting for table metadata lock"
@@ -42,7 +42,7 @@ class AbnormalKindTests(unittest.TestCase):
         self.assertEqual({sid: row["kinds"] for sid, row in rows.items() if row["kinds"]},
                          {1: ["long_running"], 3: ["long_trx"], 4: ["idle_trx"]})
         self.assertEqual(result["overview"]["abnormal"], 3)
-        self.assertEqual(result["overview"]["kinds"], {"long_running": 1, "lock_wait": 0, "long_trx": 1, "idle_trx": 1})
+        self.assertEqual(result["overview"]["kinds"], {"mdl_blocker": 0, "long_running": 1, "lock_wait": 0, "long_trx": 1, "idle_trx": 1})
 
     def test_a_session_can_be_abnormal_in_several_ways(self):
         row = by_id(view(item(1, "Sleep", 600, trx="5", trx_seconds=900)))[1]
@@ -101,35 +101,47 @@ class StatisticsTests(unittest.TestCase):
         self.assertEqual(result["stats"]["more"]["user"], 19)
 
 
+def lock(ident, kind="SHARED_READ", status="GRANTED", table="products", thread=None, sql=""):
+    return dict(session_id=ident, thread_id=thread or ident, schema="shop", table=table, type=kind,
+                status=status, duration="TRANSACTION", thread_name="thread/sql/one_connection", sql=sql)
+
+
+def locked_view(*rows, locks):
+    data=snapshot(*rows)
+    data["MetadataLocks"]={"status":"ok", "locks":locks}
+    return build_session_view(data,7)
+
+
 class HolderTests(unittest.TestCase):
-    def test_sessions_old_enough_to_hold_the_lock_are_candidates_and_always_listed(self):
-        result = view(
-            item(1, "Query", 3600, state=MDL, sql="ALTER TABLE t ADD INDEX i (a)"),             # the stuck DDL
-            item(2, "Query", 1500, state=MDL, sql="SELECT * FROM t"),                           # queued behind it
-            item(3, "Sleep", 5, trx="11", trx_seconds=4000),                                    # open transaction older than the DDL's wait
-            item(4, "Sleep", 5, trx="12", trx_seconds=100),                                     # opened later: cannot be the holder
-            item(5, "Query", 3700, sql="SELECT long_scan"),                                     # a running statement older than the wait
-            item(6, "Sleep", 5000))                                                             # idle, no transaction: holds nothing
-        rows = by_id(result)
-        self.assertEqual({sid for sid, row in rows.items() if row["holder"]}, {3, 5})
-        self.assertEqual((rows[3]["holder_basis"], rows[3]["holder_rank"], rows[5]["holder_basis"], rows[5]["holder_rank"]),
-                         ("transaction", 1, "statement", 2))   # the oldest transaction or statement first
-        self.assertEqual(result["holders"], {"waiters": 2, "oldest_wait_s": 3600, "candidates": 2})
-        self.assertFalse(rows[1]["holder"] or rows[2]["holder"])          # the waiters themselves are victims
-        self.assertIn(4, rows)                                              # the rest stays listed as an ordinary active session
+    def test_actual_read_only_idle_holder_not_an_unrelated_older_transaction(self):
+        result=locked_view(item(1,"Query",3600,state=MDL,sql="RENAME TABLE products TO old_products"),
+                           item(2,"Prepare",900,state=MDL), item(3,"Sleep",4000,trx="11",trx_seconds=4000),
+                           item(4,"Sleep",5000,trx="12",trx_seconds=5000),
+                           locks=[lock(1,"EXCLUSIVE","PENDING"), lock(2,"SHARED","PENDING"), lock(3)])
+        rows=by_id(result)
+        self.assertEqual([sid for sid,r in rows.items() if r["holder"]],[3])
+        self.assertEqual(rows[3]["holder_basis"],"metadata_locks")
+        self.assertIn("mdl_blocker",rows[3]["kinds"])
+        self.assertTrue(rows[2]["waiting"])
+        self.assertEqual(rows[1]["blocking_session_ids"],[3])
+        self.assertEqual(result["holders"]["confirmed"],1)
 
-    def test_no_waiter_means_no_candidates(self):
-        result = view(item(1, "Sleep", 5, trx="4", trx_seconds=4000), item(2, "Query", 90, sql="SELECT 1"))
-        self.assertEqual(result["holders"], {"waiters": 0, "oldest_wait_s": 0, "candidates": 0})
-        self.assertFalse(any(row["holder"] for row in result["sessions"]))
+    def test_no_lock_evidence_never_guesses_by_age(self):
+        result=view(item(1,"Query",100,state=MDL),item(2,"Sleep",5000,trx="4",trx_seconds=5000))
+        self.assertFalse(any(r["holder"] for r in result["sessions"]))
+        self.assertEqual(result["holders"]["status"],"unavailable")
 
-    def test_candidates_are_capped(self):
-        sessions = [item(1, "Query", 100, state=MDL, sql="ALTER TABLE t DROP COLUMN c")]
-        sessions += [item(100 + i, "Sleep", 1, trx=str(i + 1), trx_seconds=500 + i) for i in range(HOLDER_LIMIT + 5)]
-        result = view(*sessions)
-        self.assertEqual(sum(row["holder"] for row in result["sessions"]), HOLDER_LIMIT)
-        self.assertEqual(result["holders"]["candidates"], HOLDER_LIMIT)
+    def test_compatible_reads_and_same_thread_are_not_blockers(self):
+        result=locked_view(item(1,"Query",100,state=MDL),item(2,"Sleep",5000,trx="4",trx_seconds=5000),
+            locks=[lock(1,"SHARED_READ","PENDING"),lock(2),lock(1,"EXCLUSIVE")])
+        self.assertFalse(any(r["holder"] for r in result["sessions"]))
 
+    def test_all_proven_holders_are_kept_not_capped_to_twenty(self):
+        holders=[item(i,"Sleep",200,trx=str(i),trx_seconds=200) for i in range(2,32)]
+        result=locked_view(item(1,"Prepare",100,state=MDL),*holders,
+                           locks=[lock(1,"EXCLUSIVE","PENDING")]+[lock(i) for i in range(2,32)])
+        self.assertEqual(sum(r["holder"] for r in result["sessions"]),30)
+        self.assertEqual(result["holders"]["confirmed"],30)
 
 class ListingTests(unittest.TestCase):
     def test_a_long_node_lists_all_abnormal_sessions_and_caps_the_rest(self):
@@ -193,22 +205,22 @@ class KillStatementTests(unittest.TestCase):
 
     def test_a_standby_gets_one_kill_per_session_and_no_other_statement(self):
         out = build_kill_statements(self.NODE, self.rows(), mode="connection", snapshot_us=1_790_000_000_000_000, generated_us=1_790_000_060_000_000)
-        self.assertEqual(out["text"].splitlines(), [self.HINT + "KILL 44;", self.HINT + "KILL 312;"])
+        self.assertEqual(out["text"].splitlines(), [self.HINT + "KILL CONNECTION 44;", self.HINT + "KILL CONNECTION 312;"])
         self.assertEqual(out["statements"], out["text"].splitlines())
         self.assertEqual(out["checks"], [])                                   # no check statement, no lock query: KILL and nothing else
         self.assertEqual((out["session_ids"], out["hint"], out["snapshot_us"]), ([44, 312], "FORCE_NODE='rn-lagging'", 1_790_000_000_000_000))
         self.assertNotIn("--", out["text"])                                   # no comments either
         for line in out["text"].splitlines():
-            self.assertRegex(line, r"^/\*FORCE_NODE='rn-lagging'\*/ KILL \d+;$")
+            self.assertRegex(line, r"^/\*FORCE_NODE='rn-lagging'\*/ KILL CONNECTION \d+;$")
         self.assertNotRegex(out["text"], r"SELECT|information_schema|sys\.|schema_table_lock_waits|read_only")
 
     def test_query_mode_writes_kill_query(self):
         out = build_kill_statements(self.NODE, self.rows(), mode="query", snapshot_us=1, generated_us=2)
-        self.assertEqual(out["statements"], [self.HINT + "KILL QUERY 44;", self.HINT + "KILL QUERY 312;"])
+        self.assertEqual(out["statements"], [self.HINT + "KILL QUERY 44;"])
 
     def test_a_primary_uses_force_master(self):
         out = build_kill_statements({"node_id": "rn-main", "role": "primary", "zone": "cn-chengdu-a"}, self.rows(), mode="connection", snapshot_us=1, generated_us=2)
-        self.assertEqual(out["text"].splitlines(), ["/*FORCE_MASTER*/ KILL 44;", "/*FORCE_MASTER*/ KILL 312;"])
+        self.assertEqual(out["text"].splitlines(), ["/*FORCE_MASTER*/ KILL CONNECTION 44;", "/*FORCE_MASTER*/ KILL CONNECTION 312;"])
         self.assertEqual(out["hint"], "FORCE_MASTER")
 
     def test_protected_sessions_are_skipped_with_the_reason_and_duplicates_collapse(self):
@@ -217,29 +229,29 @@ class KillStatementTests(unittest.TestCase):
         out = build_kill_statements(self.NODE, rows, mode="connection", snapshot_us=1, generated_us=2)
         self.assertEqual(out["session_ids"], [44, 312])
         self.assertEqual(out["skipped"], [{"session_id": 9, "reason": "复制线程（Binlog Dump）"}, {"session_id": 10, "reason": "云内部账号"}])
-        self.assertEqual(out["text"].splitlines(), [self.HINT + "KILL 44;", self.HINT + "KILL 312;"])   # the skipped ids are not in the text at all
-        self.assertNotIn("KILL 9;", out["text"])
-        self.assertNotIn("KILL 10;", out["text"])
+        self.assertEqual(out["text"].splitlines(), [self.HINT + "KILL CONNECTION 44;", self.HINT + "KILL CONNECTION 312;"])   # the skipped ids are not in the text at all
+        self.assertNotIn("KILL CONNECTION 9;", out["text"])
+        self.assertNotIn("KILL CONNECTION 10;", out["text"])
 
     def test_only_protected_sessions_leave_no_statement_at_all(self):
         out = build_kill_statements(self.NODE, [dict(session_id=9, user="repl", command="Binlog Dump", seconds=1)], mode="connection", snapshot_us=1, generated_us=2)
         self.assertEqual((out["statements"], out["session_ids"], out["text"]), ([], [], ""))
 
     def test_a_user_name_cannot_put_a_statement_into_the_text(self):
-        evil = dict(session_id=5, user="x\nKILL 1; --", client="10.0.0.1 */ DROP TABLE t; /*", database="d\r\nSELECT 1;", command="Query KILL 2;",
+        evil = dict(session_id=5, user="x\nKILL CONNECTION 1; --", client="10.0.0.1 */ DROP TABLE t; /*", database="d\r\nSELECT 1;", command="Query KILL CONNECTION 2;",
                     seconds=99, kinds=[])
-        out = build_kill_statements({"node_id": "rn-1\nKILL 3;", "role": "primary", "zone": "z\nKILL 4;"}, [evil], mode="connection", snapshot_us=1, generated_us=2)
-        self.assertEqual(out["text"].splitlines(), ["/*FORCE_MASTER*/ KILL 5;"])
-        self.assertEqual(out["statements"], ["/*FORCE_MASTER*/ KILL 5;"])
+        out = build_kill_statements({"node_id": "rn-1\nKILL CONNECTION 3;", "role": "primary", "zone": "z\nKILL CONNECTION 4;"}, [evil], mode="connection", snapshot_us=1, generated_us=2)
+        self.assertEqual(out["text"].splitlines(), ["/*FORCE_MASTER*/ KILL CONNECTION 5;"])
+        self.assertEqual(out["statements"], ["/*FORCE_MASTER*/ KILL CONNECTION 5;"])
 
     def test_one_text_for_several_nodes_is_every_nodes_kills_primary_first(self):
         primary = build_kill_statements({"node_id": "rn-main", "role": "primary", "zone": "cn-chengdu-a"}, self.rows()[:1], mode="connection", snapshot_us=1, generated_us=2)
         standby = build_kill_statements(self.NODE, self.rows() + [dict(session_id=9, user="repl", command="Binlog Dump GTID", seconds=1)],
                                         mode="connection", snapshot_us=3, generated_us=2)
-        self.assertEqual(primary["statements"], ["/*FORCE_MASTER*/ KILL 312;"])
+        self.assertEqual(primary["statements"], ["/*FORCE_MASTER*/ KILL CONNECTION 312;"])
         self.assertEqual((primary["node_id"], primary["role"], primary["zone"]), ("rn-main", "primary", "cn-chengdu-a"))
         out = combine_kill_statements([primary, standby], mode="connection", generated_us=2)
-        self.assertEqual(out["text"].splitlines(), ["/*FORCE_MASTER*/ KILL 312;", self.HINT + "KILL 44;", self.HINT + "KILL 312;"])
+        self.assertEqual(out["text"].splitlines(), ["/*FORCE_MASTER*/ KILL CONNECTION 312;", self.HINT + "KILL CONNECTION 44;", self.HINT + "KILL CONNECTION 312;"])
         self.assertEqual((out["checks"], out["statements"]), ([], out["text"].splitlines()))
         self.assertEqual(out["session_ids"], [312, 44, 312])                      # the same id on two nodes is two sessions
         self.assertEqual(out["skipped"], [{"node_id": "rn-lagging", "session_id": 9, "reason": "复制线程（Binlog Dump）"}])
@@ -249,10 +261,10 @@ class KillStatementTests(unittest.TestCase):
         self.assertEqual(combine_kill_statements([], mode="connection", generated_us=2)["text"], "")
 
     def test_a_node_id_that_cannot_sit_in_a_hint_leaves_the_hint_out(self):
-        out = build_kill_statements({"node_id": "rn-1'*/ KILL 3; /*", "role": "secondary", "zone": "z"}, self.rows()[:1], mode="connection", snapshot_us=1, generated_us=2)
+        out = build_kill_statements({"node_id": "rn-1'*/ KILL CONNECTION 3; /*", "role": "secondary", "zone": "z"}, self.rows()[:1], mode="connection", snapshot_us=1, generated_us=2)
         self.assertEqual(out["hint"], "")                                      # the page then asks for a direct connection to the node
-        self.assertEqual(out["statements"], ["KILL 312;"])
-        self.assertEqual(out["text"].splitlines(), ["KILL 312;"])
+        self.assertEqual(out["statements"], ["KILL CONNECTION 312;"])
+        self.assertEqual(out["text"].splitlines(), ["KILL CONNECTION 312;"])
 
     def test_inputs_are_checked(self):
         for kwargs, rows in ((dict(mode="drop"), self.rows()), (dict(mode="connection"), []),
@@ -274,8 +286,8 @@ class KillStatementTests(unittest.TestCase):
         self.assertEqual(route_hint({**style, "node_id": "rn-x", "role": ""}), ("", ""))                    # unknown role: connect to the node itself
         primary = build_kill_statements({**style, "node_id": "rn-p", "role": "primary", "zone": "a"}, self.rows()[:1], mode="connection", snapshot_us=1, generated_us=2)
         standby = build_kill_statements({**style, "node_id": "rn-s", "role": "secondary", "zone": "a"}, self.rows(), mode="query", snapshot_us=1, generated_us=2)
-        self.assertEqual(primary["text"], "/*FORCE_MASTER*/ KILL 312;\n")
-        self.assertEqual(standby["text"].splitlines(), ["/*FORCE_SLAVE*/ KILL QUERY 44;", "/*FORCE_SLAVE*/ KILL QUERY 312;"])
+        self.assertEqual(primary["text"], "/*FORCE_MASTER*/ KILL CONNECTION 312;\n")
+        self.assertEqual(standby["text"].splitlines(), ["/*FORCE_SLAVE*/ KILL QUERY 44;"])
         self.assertNotIn("FORCE_NODE", primary["text"] + standby["text"])
 
     def test_route_hint_takes_only_plain_node_ids(self):

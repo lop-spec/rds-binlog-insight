@@ -25,16 +25,16 @@ on:
         default: false
   push:
     tags:
-      - v1.42.15-rawoss
+      - v1.42.16-rawoss
 
 permissions:
   contents: read
   packages: write
 
 env:
-  VERSION: 1.42.15-rawoss
-  LOCAL_IMAGE: local/rds-binlog-insight:1.42.15-rawoss
-  LOCAL_CLICKHOUSE_IMAGE: local/rds-binlog-insight-clickhouse:1.42.15-rawoss
+  VERSION: 1.42.16-rawoss
+  LOCAL_IMAGE: local/rds-binlog-insight:1.42.16-rawoss
+  LOCAL_CLICKHOUSE_IMAGE: local/rds-binlog-insight-clickhouse:1.42.16-rawoss
 
 jobs:
   recovery-isolation:
@@ -224,6 +224,7 @@ jobs:
             tests.test_scratch_sweep \
             tests.test_direct_sessions \
             tests.test_direct_mongo_sessions \
+            tests.test_session_mdl \
             tests.test_session_view \
             tests.test_session_store \
             tests.test_session_collector \
@@ -276,6 +277,14 @@ jobs:
           docker run --rm --cpus=1 --memory=768m --pids-limit=128 \
             --entrypoint python --workdir /src --volume "$PWD:/src:ro" \
             "$LOCAL_IMAGE" -m tools.benchmark_index_layout --raw-event-index --rows 16384
+
+      - name: Verify real idle-read MDL blockers and generated connection kills
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name session-mysql --network none --memory=768m --pids-limit=256             -e MYSQL_ALLOW_EMPTY_PASSWORD=yes mysql:8.0.36 --performance-schema=ON
+          trap 'docker logs --tail 20 session-mysql; docker rm -f session-mysql' EXIT
+          docker run --rm --network container:session-mysql --memory=512m --pids-limit=64             --entrypoint python --workdir /src --volume "$PWD:/src:ro"             -e SESSION_MDL_CI=1 -e PYTHONPATH=/src "$LOCAL_IMAGE" tools/session_mdl_drill.py
 
       - name: Verify workspace rendering and disclosure contracts
         run: node --test tests/test_workspace.cjs tests/test_workspace_impact.cjs tests/test_mongo_workspace.cjs tests/test_starrocks_workspace.cjs tests/test_instances_ui.cjs tests/test_redis_workspace.cjs tests/test_redis_evidence_ui.cjs tests/test_redis_ranking_ui.cjs tests/test_sync_lifecycle.cjs tests/test_sync_status.cjs tests/test_indexed_range.cjs tests/test_sessions_ui.cjs

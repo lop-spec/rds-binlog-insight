@@ -7,6 +7,7 @@ from contextlib import closing
 
 from app.session_store import MAX_HISTORY_ROWS, SCHEMA, SessionStore
 from app.session_view import build_session_view
+from tests.test_session_view import lock
 
 SEC = 1_000_000
 T0 = 1_790_000_000 * SEC
@@ -20,8 +21,10 @@ def item(session_id, command="Sleep", seconds=0, user="app", client="10.0.0.1", 
     return row
 
 
-def view_at(ts_us, *sessions):
+def view_at(ts_us, *sessions, locks=None):
     data = {"IsFinish": True, "SessionData": {"SessionList": list(sessions), "TotalSessionCount": len(sessions) + 100, "TimeStamp": ts_us // 1000}}
+    if locks is not None:
+        data["MetadataLocks"]={"status":"ok","locks":locks}
     return build_session_view(data, ts_us)
 
 
@@ -57,12 +60,13 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((row["command"], row["state"], row["sql"]), ("Query", MDL, "SELECT * FROM t"))
         self.assertEqual(row["kinds"], ["long_running", "lock_wait", "long_trx", "idle_trx"])
         holder_view = view_at(T0 + 120 * SEC, item(1, "Query", 100, state=MDL, sql="ALTER TABLE t ADD INDEX i (a)"),
-                              item(2, "Sleep", 3, trx="8", trx_seconds=500))
+                              item(2, "Sleep", 3, trx="8", trx_seconds=500), locks=[lock(1,"EXCLUSIVE","PENDING"),lock(2)])
         self.store.record("rm-x", "rn-1", holder_view)
         later = view_at(T0 + 180 * SEC, item(2, "Sleep", 63, trx="8", trx_seconds=560))
         self.store.record("rm-x", "rn-1", later)
         holders = [r for r in self.store.history("rm-x", "rn-1", T0 + 120 * SEC, T0 + 180 * SEC)["sessions"] if r["session_id"] == 2]
-        self.assertEqual((len(holders), holders[0]["holder"], holders[0]["holder_basis"], holders[0]["seen"]), (1, True, "transaction", 2))
+        self.assertEqual(holders[0]["blocking"][0]["table"], "products")
+        self.assertEqual((len(holders), holders[0]["holder"], holders[0]["holder_basis"], holders[0]["seen"]), (1, True, "metadata_locks", 2))
 
     def test_the_summary_row_counts_every_session_but_only_abnormal_ones_are_stored(self):
         written = self.store.record("rm-x", "rn-1", view_at(T0, item(1, "Sleep", 3), item(2, "Query", 1, sql="SELECT 1"), item(3, "Query", 40, sql="SELECT slow")))
@@ -87,7 +91,7 @@ class StoreTests(unittest.TestCase):
         self.assertLessEqual(MAX_HISTORY_ROWS, 500)
 
     def test_lock_holder_candidates_come_first_whatever_their_age(self):
-        self.store.record("rm-x", "rn-1", view_at(T0, item(1, "Query", 100, state=MDL, sql="ALTER TABLE t ADD INDEX i (a)"), item(2, "Sleep", 3, trx="8", trx_seconds=500)))
+        self.store.record("rm-x", "rn-1", view_at(T0, item(1, "Query", 100, state=MDL, sql="ALTER TABLE t ADD INDEX i (a)"), item(2, "Sleep", 3, trx="8", trx_seconds=500), locks=[lock(1,"EXCLUSIVE","PENDING"),lock(2)]))
         self.store.record("rm-x", "rn-1", view_at(T0 + 600 * SEC, item(3, "Query", 99, sql="a later slow query")))
         rows = self.store.history("rm-x", "rn-1", T0, T0 + 600 * SEC)["sessions"]
         self.assertEqual([(row["session_id"], row["holder"]) for row in rows], [(2, True), (3, False), (1, False)])
