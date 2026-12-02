@@ -227,6 +227,9 @@ h2 { margin: 0; font-size: 17px; line-height: 1.3; }
 .rise-live { margin: 8px 0 12px; }
 .notice li span, .notice li strong, .notice li code { display: inline; }
 .session-node { white-space: nowrap; }
+#view-sessions .chip, #view-sessions .muted, #view-sessions .analytics-note,
+#view-sessions .session-table td, #view-sessions .session-table th { font-size: 12px; }
+#view-sessions .muted { color: var(--muted); }
 .session-table, .session-history-table .analytics-table { min-width: 1180px; }
 .session-history-table td { white-space: nowrap; }
 .session-history-table td:nth-child(10) { white-space: normal; }

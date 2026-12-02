@@ -314,7 +314,7 @@ function sessionListHtml() {
   const truncated = (sessionsState.data?.nodes || []).some((node) => node.truncated);
   const header = `<div class="section-heading session-list-head"><div class="segmented" id="sessions-tabs" aria-label="会话范围">${tabs}</div>
     <div class="session-actions">
-      <label class="session-inline"><span>排序</span><select id="sessions-sort"><option value="seconds"${sessionsState.sort === "seconds" ? " selected" : ""}>执行时间</option>${mongo ? "" : `<option value="trx"${sessionsState.sort === "trx" ? " selected" : ""}>事务时长</option>`}<option value="id"${sessionsState.sort === "id" ? " selected" : ""}>${labels.id}</option></select></label>
+      <div class="session-inline"><label for="sessions-sort">排序</label><select id="sessions-sort"><option value="seconds"${sessionsState.sort === "seconds" ? " selected" : ""}>执行时间</option>${mongo ? "" : `<option value="trx"${sessionsState.sort === "trx" ? " selected" : ""}>事务时长</option>`}<option value="id"${sessionsState.sort === "id" ? " selected" : ""}>${labels.id}</option></select></div>
       <button type="button" class="button secondary compact" data-session-export title="导出当前活跃${mongo ? "操作" : "会话"}（CSV）">导出活跃${mongo ? "操作" : "会话"}</button>
       <button type="button" class="button primary compact" data-session-kill${selected ? "" : " disabled"} title="只生成语句，不在本页执行">${mongo ? "生成 killOp 语句" : "生成 KILL 语句"}${selected ? `（${humanCount(selected)}）` : ""}</button>
     </div></div>
