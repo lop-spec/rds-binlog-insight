@@ -216,7 +216,11 @@ class ResourceAndReadiness(unittest.TestCase):
         self.assertEqual(result['statements'],[])
         self.assertTrue(result['skipped'])
         fixture.service._wall_us=lambda:T0+60*SEC
-        with self.assertRaisesRegex(ValueError,'快照已过期'):fixture.service.kill_statements(fixture.payload())
+        # Old pages trigger an uncached identity check, not a time-only rejection.
+        result=fixture.service.kill_statements(fixture.payload())
+        self.assertEqual(result['statements'],[])
+        self.assertTrue(result['skipped'])
+        self.assertTrue(fixture.live.fresh[-1])
 
 
 if __name__=='__main__':unittest.main()
