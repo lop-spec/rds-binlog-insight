@@ -297,9 +297,9 @@ function eventQueryString(includePage = true) {
   if ($("#filter-table").value.trim()) params.set("table", $("#filter-table").value.trim());
   if ($("#filter-source").value) params.set("source", $("#filter-source").value);
   if (state.txnFilter) params.set("transaction", state.txnFilter);
-  if ($("#filter-connection").value.trim()) params.set("connection", $("#filter-connection").value.trim());
-  if ($("#filter-account").value.trim()) params.set("account", $("#filter-account").value.trim());
-  if ($("#filter-status").value) params.set("status", $("#filter-status").value);
+  if (!isIndexedBinlogQuery() && $("#filter-connection").value.trim()) params.set("connection", $("#filter-connection").value.trim());
+  if (!isIndexedBinlogQuery() && $("#filter-account").value.trim()) params.set("account", $("#filter-account").value.trim());
+  if (!isIndexedBinlogQuery() && $("#filter-status").value) params.set("status", $("#filter-status").value);
   // Only the audit form's own operation boxes: the analysis page's evidence-source chips share the chip style (class), are
   // checked by default and carry no value, and used to turn every audit query into operation=on (0 rows).
   const operations = $$("#view-audit .operation-filter input:checked").map((item) => item.value);

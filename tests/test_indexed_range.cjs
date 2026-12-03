@@ -56,8 +56,8 @@ test('audit rows carry a user column: the account where the source records one, 
   assert.match(slow, /<td><span class="primary-cell" title="analyst">analyst<\/span><\/td>/);
   assert.match(slow, /10\.0\.0\.8/);
   assert.doesNotMatch(slow, /10\.0\.0\.8 · analyst/);                      // the account no longer hides in the source cell
-  assert.match(audit, /title="该记录没有账号信息">—/);
-  assert.match(binlog, /title="Binlog 不记录执行账号">—/);
+  assert.match(audit, /title="此来源未提供账号；事务归因是独立证据，未知不能排除任何人">—/);
+  assert.match(binlog, /title="此来源未提供账号；事务归因是独立证据，未知不能排除任何人">—/);
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
   assert.match(html, /<table class="data-table audit-table">\s*<thead><tr><th>事件时间<\/th><th>SQL \/ 行变更<\/th><th>用户<\/th><th>对象<\/th>/);
 });
@@ -142,7 +142,7 @@ test('primary-key mode forbids scan fallback and removes unavailable audit filte
   node('filter-keyword').value = '5917';
   node('filter-account').value = 'old account';
   run('syncQueryMode()');
-  assert.equal(node('filter-account').value, '');
+  assert.equal(node('filter-account').value, 'old account');
   assert.equal(node('filter-account').disabled, true);
   assert.equal(node('filter-account-field').hidden, true);
   assert.equal(node('binlog-query-policy').hidden, false);
@@ -166,7 +166,7 @@ test('keyword query keeps the keyword but clears unsupported audit filters in fo
   assert.equal(payload.source, 'binlog');
   assert.equal(payload.keyword, '157683');
   assert.equal(payload.status, '');
-  assert.equal(node('filter-status').value, '');
+  assert.equal(node('filter-status').value, 'success');
   assert.equal(node('filter-status').disabled, true);
   assert.equal(node('filter-status-field').hidden, true);
   assert.equal(node('filter-keyword-mode').disabled, false);
@@ -238,7 +238,7 @@ test('actual submit converts the broad custom form before POST and keeps the key
   assert.equal(payload.indexedOnly, true);
   for (const key of ['status', 'account', 'connection']) {
     assert.equal(payload[key], '');
-    assert.equal(node('filter-' + key).value, '');
+    assert.equal(node('filter-' + key).value, {status:'success',account:'stale account',connection:'stale connection'}[key]);
     assert.equal(node('filter-' + key).disabled, true);
   }
   assert.equal(new Date(node('filter-start').value).getTime() * 1000, payload.startEpochUs);
@@ -289,7 +289,7 @@ test('empty indexed results identify the executed interval, not all history', ()
     renderEvents({rows: [], tiers_used: ['raw-event-index']});`);
   assert.match(node('result-meta').textContent, /0 条.*仅查询.*其他时间未检索/);
   assert.ok(node('result-meta').textContent.includes(run('formatTime(1789956949000000)')));
-  assert.equal(node('event-empty strong').textContent, '所查区间没有匹配记录');
+  assert.equal(node('event-empty strong').textContent, '可查范围内没有匹配');
   assert.match(node('event-empty span').textContent, /其他历史尚未查询/);
   assert.ok(!node('event-empty span').textContent.includes('同步'));
 });
@@ -329,4 +329,21 @@ test('gaps within a range are counted per reason and never outside the range', (
   ];
   assert.deepEqual(gapsWithin(gaps, 15_000, 35_000), { total: 2, counts: { source_missing: 1, pending: 1 } });
   assert.deepEqual(gapsWithin(gaps, 50_000, 60_000), { total: 0, counts: {} });
+});
+
+
+test('evidence text preserves large numbers and original selection', () => {
+ const {run} = uiFixture();
+ assert.equal(run(`prettyJson('{"id":9007199254740993,"amount":1.2300}')`), '{"id":9007199254740993,"amount":1.2300}');
+ assert.equal(run(`rowSql({row_query:'original fixture',sql_text:'reconstruction',sql_kind:'PSEUDO'})`),'original fixture');
+ assert.equal(run(`transactionLabel({transaction_context_id:'client',gtid:'source'})`),'客户端 client');
+ assert.equal(run(`originalSqlState({original_sql_state:'expired'})`),'原文词典已逾期');
+});
+test('column changes and incomplete emptiness stay explicit', () => {
+ const {run,node} = uiFixture();
+ run(`renderEvents({rows:[{event_id:'source',change_id:'col',sql_kind:'CORE_HISTORY',after_json:'{"a":null}'}],tiers_used:['clickhouse-core-history'],coverage_note:'fixture'});`);
+ assert.match(node('event-rows').children[0].innerHTML,/列变更/);
+ run(`renderEvents({rows:[],tiers_used:['clickhouse-core-history'],coverage_gap_count:1});`);
+ assert.equal(node('event-empty strong').textContent,'已查部分未发现匹配');
+ assert.match(node('result-meta').textContent,/覆盖证据未提供/);
 });
