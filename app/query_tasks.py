@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
+from .durable_file import sync_parent
 import json
 import logging
 import os
@@ -183,13 +185,22 @@ class QueryTaskManager:
             task_id = self.metadata.create_query_task(dict(query))
             control = QueryControl(task_id, self.metadata, deadline=deadline)
             self._controls[task_id] = control
-            self._futures[task_id] = self._executor.submit(
-                self._run,
-                task_id,
-                dict(query),
-                control,
-            )
+            try:
+                future = self._executor.submit(self._run, task_id, dict(query), control)
+            except Exception:
+                self._controls.pop(task_id, None)
+                self.metadata.finish_query_task(task_id, 'failed', '执行器未接收任务', error_code='SUBMIT_FAILED')
+                raise
+            self._futures[task_id] = future
+            future.add_done_callback(lambda f: self._release(task_id, f))
         return task_id
+
+    def _release(self, task_id, future):
+        with self._lock:
+            self._controls.pop(task_id, None)
+            self._futures.pop(task_id, None)
+        if future.cancelled():
+            self.metadata.finish_query_task(task_id, 'cancelled', '开始前已取消', error_code=QueryCancelled.code)
 
     def _prune_history(self) -> None:
         for path in self.result_dir.glob('*.json.gz'):
@@ -239,7 +250,7 @@ class QueryTaskManager:
             self.metadata.finish_query_task(
                 task_id,
                 "succeeded",
-                "查询完成",
+                "查询完成；存在未覆盖区间" if result.get('coverage_gap_count') else "查询执行完成；覆盖范围见结果",
                 result_path=result_path,
                 result_bytes=result_bytes,
             )
@@ -261,10 +272,8 @@ class QueryTaskManager:
                 error_code=str(getattr(exc, "code", "QUERY_FAILED")),
             )
         finally:
-            self._prune_history()
-            with self._lock:
-                self._controls.pop(task_id, None)
-                self._futures.pop(task_id, None)
+            try:self._prune_history()
+            except Exception:LOGGER.exception('Query history cleanup failed; task slot still releases')
 
     def cancel(self, task_id: str) -> dict[str, Any]:
         task = self.metadata.request_query_task_cancel(str(task_id))
@@ -284,7 +293,13 @@ class QueryTaskManager:
         if task is None:
             return None
         result_path = str(task.pop("_result_path", "") or "")
-        task["result"] = self._read_result(result_path) if result_path else None
+        path = self.result_dir / result_path
+        valid_name = bool(result_path and Path(result_path).name==result_path and result_path.startswith(str(task_id)+'.'))
+        try:expired = valid_name and time.time()-path.stat().st_mtime>86400
+        except OSError:expired = False
+        task["result"] = self._read_result(result_path) if valid_name else None
+        task['result_state'] = 'available' if task['result'] is not None else 'expired' if expired else 'unreadable' if result_path else 'not_created'
+        task['scope'] = 'shared_task; not a private execution audit'
         return task
 
     def list(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -295,20 +310,21 @@ class QueryTaskManager:
         task_id: str,
         result: dict[str, Any],
     ) -> tuple[str, int]:
-        payload = json.dumps(
-            result,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        ).encode("utf-8")
-        compressed = gzip.compress(payload, compresslevel=6, mtime=0)
-        name = f"{task_id}.json.gz"
-        destination = self.result_dir / name
-        temporary = self.result_dir / f".{name}.{os.getpid()}.tmp"
-        temporary.write_bytes(compressed)
-        os.replace(temporary, destination)
-        return name, len(compressed)
+        temporary = self.result_dir / f".{task_id}.{os.getpid()}.tmp"
+        try:
+            with temporary.open('wb') as handle:
+                with gzip.GzipFile(filename='', fileobj=handle, mode='wb', compresslevel=6, mtime=0) as stream:
+                    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True, separators=(',',':'), default=str)
+                    for chunk in encoder.iterencode(result):stream.write(chunk.encode('utf-8'))
+                handle.flush();os.fsync(handle.fileno())
+            with temporary.open('rb') as handle:digest = hashlib.file_digest(handle,'sha256').hexdigest()
+            name = f"{task_id}.{digest}.json.gz"
+            size = temporary.stat().st_size
+            destination = self.result_dir/name
+            os.replace(temporary,destination);sync_parent(destination)
+            return name,size
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def _read_result(self, name: str) -> dict[str, Any] | None:
         if not name or Path(name).name != name:
@@ -318,7 +334,10 @@ class QueryTaskManager:
             if time.time()-path.stat().st_mtime > 86400:
                 path.unlink(missing_ok=True)
                 return None
-            return json.loads(gzip.decompress(path.read_bytes()).decode("utf-8"))
+            raw = path.read_bytes()
+            parts = name.split('.')
+            if len(parts)==4 and (len(parts[1])!=64 or hashlib.sha256(raw).hexdigest()!=parts[1]):return None
+            return json.loads(gzip.decompress(raw).decode("utf-8"))
         except (OSError, ValueError, json.JSONDecodeError):
             return None
 

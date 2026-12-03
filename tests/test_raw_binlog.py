@@ -391,7 +391,7 @@ class QueryTests(unittest.TestCase):
         self.assertFalse(matches(storage,row,{'keyword':'no_%'},0,200,{}))
         storage.exact_index.primary_key_match.return_value=None
         with self.assertRaises(RawBinlogError) as caught:
-            matches(storage,row,{'exact':{'value':'1'}},0,200,{})
+            matches(storage,row,{'exact':{'kind':'PRIMARY_KEY','value':'1'}},0,200,{})
         self.assertEqual(caught.exception.code,'EXACT_SCHEMA_UNKNOWN')
 
     def test_deadline_and_byte_budget_fail_closed(self):

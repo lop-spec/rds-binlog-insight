@@ -1,5 +1,6 @@
 import json
 import re
+from datetime import datetime, UTC
 import unittest
 from unittest import mock
 
@@ -42,8 +43,8 @@ class KeywordTests(unittest.TestCase):
     def test_or_mode_and_term_limit(self):
         params = {}
         clause = br.keyword_conditions({"keyword": " ".join(f"t{i}" for i in range(30)), "keyword_mode": "or"}, params)
-        self.assertEqual(clause.count(" OR "), 19)
-        self.assertEqual(len([k for k in params if k.startswith("kw")]), 20)
+        self.assertEqual(clause.count(" OR "), 29)
+        self.assertEqual(len([k for k in params if k.startswith("kw")]), 30)
 
     def test_user_text_never_reaches_sql(self):
         hostile = "x'); DROP TABLE t; --"
@@ -119,7 +120,7 @@ class CoverageTests(unittest.TestCase):
     def test_no_files_is_an_explicit_gap_not_a_silent_zero(self):
         result = br.coverage_runs([], set(), 0, 100)
         self.assertEqual(result["gaps"], [{"start": 0, "end": 100, "reason": "no_data", "files": 0}])
-        self.assertEqual(br.coverage_note(br.coverage_runs(self.FILES, set("abcdefg"), 0, 70)), "所选区间已完整入库并检索")
+        self.assertEqual(br.coverage_note(br.coverage_runs(self.FILES, set("abcdefg"), 0, 70)), "目录覆盖时段已入库并检索；不是全库执行历史")
 
 
 class PresentationTests(unittest.TestCase):
@@ -204,12 +205,12 @@ class BackendTests(unittest.TestCase):
         row = {"event_id": "e", "event_epoch_us": START + 5, "instance_id": "rm-1", "database_name": "shop",
                "table_name": "customer_profile", "operation": "UPDATE", "before_json": "{}", "after_json": "{}",
                "row_query_hash": 9, "sql_kind": "PSEUDO"}
-        backend.ch.rows.side_effect = [[row, dict(row, event_id="f")], [{"row_query_hash": "9", "row_query": "UPDATE x"}]]
+        backend.ch.rows.side_effect = [[row, dict(row, event_id="f")], [{"event_date": datetime.fromtimestamp(START / 1e6, UTC).date().isoformat(), "variants":1, "row_query_hash": "9", "row_query": "UPDATE x"}]]
         result = backend.query(scoped(limit=1), START, END)
         self.assertEqual(result["tiers_used"], [br.TIER])
         self.assertTrue(result["has_more"])
         self.assertFalse(result["exact_index_complete"])
-        self.assertEqual(result["coverage_gap_count"], 1)
+        self.assertEqual(result["coverage_gap_count"], 2)  # old rows expired plus the original pending gap
         self.assertEqual(result["rows"][0]["row_query"], "UPDATE x")
         sql = backend.ch.rows.call_args_list[0].args[0]
         self.assertIn("FROM insight.binlog_rows_v1", sql)
@@ -308,7 +309,7 @@ class Release1291Tests(unittest.TestCase):
         result = br.coverage_runs(files, {"a"}, 10, 20)
         self.assertEqual(result["intervals"], [[10, 20]])
         self.assertEqual(result["gaps"], [])
-        self.assertEqual(br.coverage_note(result), "所选区间已完整入库并检索")
+        self.assertEqual(br.coverage_note(result), "目录覆盖时段已入库并检索；不是全库执行历史")
 
     def test_move_keeps_only_table_rows_and_ddl(self):
         client = mock.Mock()

@@ -17,7 +17,7 @@ TABLE = 'insight.binlog_core_changes_v1'
 FULL_HISTORY_US = 14 * 86400 * 1_000_000
 FIELDS = ('instance_id,database_name,table_name,event_epoch_us,operation,transaction_id,gtid,'
           'source_file_name,start_position,end_position,row_index,`column`,before_present,after_present,'
-          'before_value,after_value,redacted,key_before_json,key_after_json,change_id')
+          'before_value,after_value,redacted,key_before_json,key_after_json,change_id,event_id,source_file_id,schema_version')
 
 
 def cutoff():
@@ -79,7 +79,7 @@ def source_span(meta, configured, database, table):
     return span, keys
 
 
-def statement(query, lo, hi, keys, *, change_id=None):
+def statement(query, lo, hi, keys, *, change_id=None, event_id=None):
     params = {'i': query['instance'], 'd': query['database'], 'b': query['table'], 'lo': lo, 'hi': hi}
     terms = ['instance_id={i:String}', 'database_name={d:String}', 'table_name={b:String}',
              "event_date BETWEEN toDate(fromUnixTimestamp64Micro({lo:Int64}, 'UTC')) AND toDate(fromUnixTimestamp64Micro({hi:Int64}, 'UTC'))",
@@ -87,6 +87,9 @@ def statement(query, lo, hi, keys, *, change_id=None):
     if change_id is not None:
         params['cid'] = change_id
         terms.append('change_id={cid:String}')
+    if event_id is not None:
+        params['eid'] = event_id
+        terms.append('event_id={eid:String}')
     if query.get('transaction'):
         params['tx'] = str(query['transaction'])
         terms.append('(gtid={tx:String} OR transaction_id={tx:String})')
@@ -100,7 +103,7 @@ def statement(query, lo, hi, keys, *, change_id=None):
         params.update(k=keys[0], pk=str(exact['value']), pkjson=json.dumps(str(exact['value']), ensure_ascii=False))
         terms.append("(JSONExtractRaw(ifNull(key_before_json,''),{k:String}) IN ({pk:String},{pkjson:String}) OR JSONExtractRaw(ifNull(key_after_json,''),{k:String}) IN ({pk:String},{pkjson:String}))")
     search = []
-    for i, word in enumerate(str(query.get('keyword') or '').split()[:20]):
+    for i, word in enumerate(str(query.get('keyword') or '').split()):
         params[f'w{i}'] = word
         search.append(f"positionCaseInsensitiveUTF8(concat(`column`,' ',ifNull(before_value,''),' ',ifNull(after_value,''),' ',ifNull(key_before_json,''),' ',ifNull(key_after_json,'')),{{w{i}:String}})>0")
     if search:
@@ -120,7 +123,11 @@ SETTINGS = {'max_threads': 1, 'optimize_read_in_order': 0, 'max_final_threads': 
 
 def present(row):
     out = dict(row)
-    out['event_id'] = row['change_id']
+    out['source_event_id'] = row.get('event_id')
+    out['event_id'] = row.get('event_id') or row['change_id']
+    out['evidence_granularity'] = 'column_change'
+    out['unlisted_columns'] = 'not_represented; not SQL NULL'
+    out['transaction_time_kind'] = 'visible_column_event; not transaction start or commit'
     out['sql_kind'] = 'CORE_HISTORY'
     out['raw_event_type'] = 'CORE_HISTORY'
     out['row_query'] = out['sql_text'] = ''
@@ -191,7 +198,7 @@ def routed(rows, query, start, end, bound, configured, *, control=None):
     covered = sum(max(0,b-a+1) for a,b in intervals)
     summary={'gaps':gaps,'covered_us':covered,'requested_us':end-start+1}
     return {**(recent or {}), 'rows':results[:limit], 'has_more':more,'limit':limit,'offset':offset,
-            'tiers_used':['clickhouse-binlog-rows',TIER], 'range_requests':0,'range_bytes':0,
+            'tiers_used':(['clickhouse-binlog-rows'] if recent is not None else [])+([TIER] if hi >= lo and not (recent and recent['has_more']) else []), 'range_requests':0,'range_bytes':0,
             'exact_index_complete':False,'coverage_found':bool(intervals),'covered_intervals':intervals,
             'coverage_gaps':gaps[:200],'coverage_gap_count':len(gaps),'covered_us':covered,'requested_us':end-start+1,
             'range_start_epoch_us':start,'range_end_epoch_us':end,

@@ -249,7 +249,7 @@ async function alignCustomIndexedRange() {
   }
   if (coverage.mode === "binlog-rows") {
     $("#filter-end").setCustomValidity("");
-    $("#indexed-range-hint").textContent = `按所选时间完整查询 · ${gapCopy(coverage.gaps, start, end)}`;
+    $("#indexed-range-hint").textContent = `按所选时间提交查询 · ${gapCopy(coverage.gaps, start, end)}`;
     return;
   }
   const selected = indexedCustomRange(coverage.intervals || [], start, end);
@@ -339,10 +339,11 @@ function eventQueryPayload() {
     if (!payload.instance || !payload.database || !payload.table) throw new Error("索引快查需要选择实例并填写完整库名、表名");
     if (!params.has("startEpochUs") || !params.has("endEpochUs")) throw new Error("请先选择可用的已索引区间");
     payload.indexedOnly = true;
+    payload.connection = payload.account = payload.status = "";
     payload.source = "binlog";
   }
   if ($("#filter-query-mode").value === "primary-key") {
-    const value = $("#filter-keyword").value.trim();
+    const value = $("#filter-keyword").value;
     if (!payload.database || !payload.table) throw new Error("主键精确查询必须填写完整数据库名和表名");
     if (!value) throw new Error("请填写主键值");
     payload.keyword = "";
@@ -362,7 +363,6 @@ function syncQueryMode() {
   $("#filter-value-field").hidden = mode === "indexed-time";
   for (const id of ["connection", "account", "status"]) {
     const input = $("#filter-" + id);
-    if (fast) input.value = "";
     input.disabled = fast;
     $("#filter-" + id + "-field").hidden = fast;
   }
@@ -387,16 +387,8 @@ function validateEventRange() {
   if (start && end && start > end) {
     throw new Error("结束时间必须晚于或等于开始时间");
   }
-  const latestEpochUs = Number(state.status?.summary?.latestEpochUs || 0);
-  if (!isIndexedBinlogQuery() && end && latestEpochUs > 0 && end.getTime() * 1000 > latestEpochUs) {
-    const latestText = formatTime(latestEpochUs);
-    const message = `结束时间超出已有数据范围；当前已解析数据只到 ${latestText}`;
-    endInput.setCustomValidity(message);
-    endInput.reportValidity();
-    const error = new Error(message);
-    error.code = "QUERY_END_AFTER_LATEST";
-    throw error;
-  }
+  // A cached global watermark cannot reject a different source's valid time.
+
 }
 
 function operationClass(value) {
@@ -441,7 +433,7 @@ function rowSql(row) {
 function auditUserCell(row) {
   const account = String(row.database_account || "").trim();
   if (account) return `<span class="primary-cell" title="${escapeHtml(account)}">${escapeHtml(account)}</span>`;
-  const reason = ["SLOW_LOG", "TABULARIS_AUDIT"].includes(row.raw_event_type) ? "该记录没有账号信息" : "Binlog 不记录执行账号";
+  const reason = "此来源未提供账号；事务归因是独立证据，未知不能排除任何人";
   return `<span class="primary-cell muted" title="${reason}">—</span>`;
 }
 
@@ -460,10 +452,10 @@ function renderEvents(result) {
   tbody.innerHTML = "";
   const rows = result.rows || [];
   $("#event-empty").hidden = rows.length > 0;
-  const rowsResult = (result.tiers_used || []).includes("clickhouse-binlog-rows");
+  const rowsResult = (result.tiers_used || []).some(t => ["clickhouse-binlog-rows", "clickhouse-core-history"].includes(t));
   const indexedResult = rowsResult || (result.tiers_used || []).includes("raw-event-index");
   const lastChanges = Boolean(result.last_change_windows?.length);
-  $("#event-empty strong").textContent = indexedResult ? (lastChanges ? "没有符合条件的保留记录" : "所查区间没有匹配记录") : "还没有查询结果";
+  $("#event-empty strong").textContent = indexedResult ? (result.coverage_gap_count ? "已查部分未发现匹配" : lastChanges ? "没有符合条件的保留记录" : "可查范围内没有匹配") : "还没有查询结果";
   $("#event-empty span").textContent = rowsResult
     ? (result.coverage_note || "所选时段已检索")
     : indexedResult ? "仅检查结果标题显示的时间段；其他历史尚未查询。" : "完成一次同步，或调整上方时间范围后查询。";
@@ -474,7 +466,7 @@ function renderEvents(result) {
     tr.dataset.eventId = row.event_id;
     const sql = rowSql(row);
     const object = [row.database_name, row.table_name].filter(Boolean).join(".") || "—";
-    const transaction = row.transaction_context_id || row.gtid || row.transaction_id || "—";
+    const transaction = transactionLabel(row);
     const auditEvent = row.raw_event_type === "TABULARIS_AUDIT";
     const sourceLabel = auditEvent ? "本地执行日志" : (row.source_file_name || "—");
     // 来源明细按「有没有」判断，不按事件类型判断：慢日志的 raw_event_type 是
@@ -487,20 +479,12 @@ function renderEvents(result) {
     const sqlKind = String(row.sql_kind || "").toUpperCase();
     // 行事件带了 RowsQuery 原文时展示的就是原文，标签不能再写「重建」。
     const hasRowQuery = Boolean(row.row_query) && sqlKind !== "ORIGINAL";
-    const sqlLabel = auditEvent
-      ? "执行"
-      : sqlKind === "LAST_CHANGE"
-      ? "末次修改"
-      : hasRowQuery
-      ? "原始"
-      : sqlKind === "PSEUDO"
-      ? "重建"
-      : sqlKind === "ORIGINAL"
-      ? "原始"
-      : "事件";
+    const sqlLabel = auditEvent ? "客户端上报" : sqlKind === "CORE_HISTORY" ? "列变更"
+      : sqlKind === "LAST_CHANGE" ? "末次修改" : hasRowQuery ? "原文片段"
+      : sqlKind === "PSEUDO" ? "重建示意" : sqlKind === "ORIGINAL" ? "来源文本" : "事件";
     const status = executionStatusLabel(row.execution_status);
     tr.innerHTML = `
-      <td><span class="primary-cell mono">${escapeHtml(formatTime(row.event_time_utc, true))}</span><span class="secondary-cell mono">${escapeHtml(String(row.event_time_utc || "").slice(0, 10))}</span></td>
+      <td><span class="primary-cell mono">${escapeHtml(formatTime(row.event_time_utc, true))}</span><span class="secondary-cell mono">${escapeHtml(String(row.event_time_utc || "").slice(0, 10) + " UTC")}</span></td>
       <td><span class="primary-cell sql-preview"><span class="kind-label">${escapeHtml(sqlLabel)}</span>${escapeHtml(sql)}</span><span class="secondary-cell">${escapeHtml(row.raw_event_type || "")}</span></td>
       <td>${auditUserCell(row)}</td>
       <td><span class="primary-cell">${escapeHtml(object)}</span><span class="secondary-cell">${escapeHtml(row.host_instance_id || "主/备编号未知")}</span></td>
@@ -544,7 +528,7 @@ function renderEvents(result) {
     state.lastBackfillMessage = "";
     // Table-row results report coverage themselves; the legacy "scanned exactly" copy would contradict it.
     const exactCopy = !rowsResult && result.exact_index_complete === false
-      ? " · 精确索引回填中，本次已准确扫描"
+      ? " · 精确索引覆盖不完整；以实际检索层和范围为准"
       : "";
     $("#result-meta").textContent = rows.length
       ? `本页 ${rows.length} 条 · ${state.queryLimit} 条/页${tierCopy}${exactCopy}`
@@ -552,10 +536,10 @@ function renderEvents(result) {
     $("#result-meta").title = "";
     if (rowsResult) {
       const seconds = Number.isFinite(result.query_ms) ? ` · ${(result.query_ms / 1000).toFixed(1)} 秒` : "";
-      $("#result-meta").textContent += `${seconds} · ${result.coverage_note || "所选区间已完整检索"}`;
+      $("#result-meta").textContent += `${seconds} · ${result.coverage_note || "覆盖证据未提供"}`;
       const gaps = result.coverage_gaps || [];
       if (gaps.length) {
-        const lines = gaps.slice(0, 40).map((gap) => `${formatTime(gap.start)} — ${formatTime(gap.end)} · ${GAP_LABELS[gap.reason] || gap.reason}${gap.files ? `（${gap.files} 个文件）` : ""}`);
+        const lines = gaps.slice(-40).map((gap) => `${formatTime(gap.start)} — ${formatTime(gap.end)} · ${GAP_LABELS[gap.reason] || gap.reason}${gap.files ? `（${gap.files} 个文件）` : ""}`);
         const more = (result.coverage_gap_count || gaps.length) > lines.length ? `\n…共 ${result.coverage_gap_count} 段` : "";
         $("#result-meta").title = "未覆盖时段：\n" + lines.join("\n") + more;
       }
@@ -633,14 +617,22 @@ function renderQueryTasks(tasks) {
 
 async function loadQueryTask(taskId) {
   state.activeQueryTaskId = taskId;
+  const request = state.queryTaskRequest = (state.queryTaskRequest || 0) + 1;
+  state.renderedQueryTaskId = "";
+  renderEvents({rows:[], tiers_used:[]});
   renderQueryTasks(state.queryTasks);
   const task = await api(`/api/query-task?id=${encodeURIComponent(taskId)}`);
+  if (state.activeQueryTaskId !== taskId || state.queryTaskRequest !== request) return;
   state.activeQuery = task.query || null;
   state.queryOffset = Number(task.query?.offset || 0);
   state.queryLimit = Number(task.query?.limit || 100);
   if (task.status === "succeeded" && task.result) {
     renderEvents(task.result);
     state.renderedQueryTaskId = task.id;
+    return;
+  }
+  if (task.status === "succeeded" && !task.result) {
+    $("#result-meta").textContent = "结果已逾期或不可读，不展示其他任务的数据";
     return;
   }
   const total = Number(task.total_parts || 0);
@@ -726,8 +718,22 @@ async function runQuery(queryOverride = null) {
 }
 
 function prettyJson(value) {
-  if (!value) return "—";
-  try { return JSON.stringify(JSON.parse(value), null, 2); } catch { return String(value); }
+  // Preserve source digits, decimal spelling and escapes. JSON.parse would
+  // round MySQL BIGINT / DECIMAL before the user even copies the evidence.
+  return value === null || value === undefined || value === "" ? "—" : String(value);
+}
+
+function originalSqlState(row) {
+  const states = {available_prefix:"源原文片段，完整性未证明", expired:"原文词典已逾期",
+    not_recorded:"源记录没有原文", missing_dictionary:"原文词典缺失", read_failed:"原文读取失败",
+    ambiguous:"原文摘要有冲突", not_retained_in_this_layer:"此层不保留原文"};
+  return states[row.original_sql_state] || (row.row_query ? "源原文，完整性未知" : "此来源未提供原文状态");
+}
+
+function transactionLabel(row) {
+  if (row.transaction_context_id) return `客户端 ${row.transaction_context_id}`;
+  if (row.gtid) return `GTID ${row.gtid}`;
+  return row.transaction_id ? `内部 ${row.transaction_id}` : "—";
 }
 
 async function openDetail(eventId, locator = "", instance = "") {
@@ -742,7 +748,8 @@ async function openDetail(eventId, locator = "", instance = "") {
     const auditEvent = row.raw_event_type === "TABULARIS_AUDIT";
     const slowEvent = row.raw_event_type === "SLOW_LOG";
     const normalizedKind = String(row.sql_kind || "").toUpperCase();
-    const sqlKind = auditEvent ? "本地执行原始文本" : slowEvent ? "RDS 慢日志原始 SQL" : normalizedKind === "PSEUDO" ? "根据行镜像重建，不可直接回放" : normalizedKind === "ORIGINAL" ? "Binlog 携带的原始文本" : "无 SQL 文本";
+    const sqlKind = auditEvent ? "客户端上报文本（可能已脱敏）" : slowEvent ? "RDS 慢日志文本（旧记录可能有采集注释）"
+      : row.row_query ? originalSqlState(row) : normalizedKind === "PSEUDO" ? "行变化示意，不可执行" : "此层无 SQL 原文";
     const auditDetails = auditEvent ? `
       <div class="detail-grid audit-detail-grid">
         ${detailMeta("执行状态", executionStatusLabel(row.execution_status))}
@@ -754,7 +761,7 @@ async function openDetail(eventId, locator = "", instance = "") {
         ${detailMeta("执行耗时", `${Number(row.execution_time_ms || 0).toLocaleString()} ms`)}
         ${detailMeta("影响行数", Number(row.affected_rows || 0).toLocaleString())}
         ${detailMeta("Batch ID", row.batch_id)}
-        ${detailMeta("语句序号", Number(row.statement_index) >= 0 ? Number(row.statement_index).toLocaleString() : "—")}
+        ${detailMeta("语句序号", row.statement_index != null && Number.isInteger(Number(row.statement_index)) && Number(row.statement_index) >= 0 ? String(row.statement_index) : "—")}
         ${detailMeta("事务上下文", row.transaction_context_id)}
         ${detailMeta("来源", "本地执行日志")}
       </div>
@@ -779,16 +786,21 @@ async function openDetail(eventId, locator = "", instance = "") {
       <div class="detail-grid">
         ${detailMeta("事件时间 UTC", row.event_time_utc)}
         ${detailMeta("操作", row.operation)}
-        ${detailMeta("GTID / 事务", row.transaction_context_id || row.gtid || row.transaction_id || "—")}
+        ${detailMeta("事务标识", transactionLabel(row))}
         ${detailMeta("XID", row.xid || "—")}
-        ${detailMeta("Server / Thread", auditEvent ? "本地客户端" : slowEvent ? `RDS 慢日志 / ${row.thread_id || "—"}` : `${row.server_id || 0} / ${row.thread_id || 0}`)}
+        ${detailMeta("Server / Thread", auditEvent ? "本地客户端" : slowEvent ? `RDS 慢日志 / ${row.thread_id || "—"}` : normalizedKind === "CORE_HISTORY" ? "此层不保留" : `${row.server_id ?? "未知"} / ${row.thread_id ?? "未知"}`)}
         ${detailMeta("位置", auditEvent ? "客户端执行事件" : slowEvent ? (row.source_file_name || "RDS 慢日志") : `${row.source_file_name || "—"} : ${row.start_position} → ${row.end_position}`)}
       </div>
       ${auditDetails}
       ${slowDetails}
       ${row.sql_truncated ? '<p class="analytics-note">SQL为截断预览，不可直接回放。</p>' : ''}
-      ${normalizedKind === "LAST_CHANGE" ? '<p class="analytics-note">该窗口只保留末次有效修改，不含原 SQL。</p>' : detailBlock(`SQL · ${sqlKind}`, row.sql_text || row.row_query || "—")}
-      ${normalizedKind === "LAST_CHANGE" ? detailBlock("行定位", prettyJson(row.key_after_json || row.key_before_json)) : ""}
+      ${normalizedKind === "CORE_HISTORY" ? '<p class="analytics-note">仅显示已保留的列变化；未列出的列不是 NULL，也不代表没有变化。</p>' : ''}
+      ${normalizedKind === "LAST_CHANGE" ? '<p class="analytics-note">该窗口只保留末次有效修改，不含原 SQL。</p>' : normalizedKind === "CORE_HISTORY" ? '' : detailBlock(`SQL · ${sqlKind}`, rowSql(row))}
+      ${row.original_sql_state ? detailMeta("原文状态", originalSqlState(row)) : ''}
+      ${["LAST_CHANGE","CORE_HISTORY"].includes(normalizedKind) ? detailBlock("行定位", prettyJson(row.key_after_json || row.key_before_json)) : ""}
+      ${row.source_file_id ? detailBlock("源文件 ID", row.source_file_id) : ''}
+      ${row.schema_version ? detailMeta("列版本", row.schema_version) : ''}
+      ${row.change_id ? detailBlock("列变更 ID", row.change_ids ? row.change_ids.join('\n') : row.change_id) : ''}
       ${auditEvent || slowEvent ? "" : detailBlock("变更前 BEFORE", prettyJson(row.before_json))}
       ${auditEvent || slowEvent ? "" : detailBlock("变更后 AFTER", prettyJson(row.after_json))}
       ${auditEvent || slowEvent ? "" : detailBlock("列信息", prettyJson(row.columns_json))}
@@ -802,11 +814,11 @@ async function openDetail(eventId, locator = "", instance = "") {
 }
 
 function detailMeta(label, value) {
-  return `<div class="detail-meta"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value || "—")}</strong></div>`;
+  return `<div class="detail-meta"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value ?? "—")}</strong></div>`;
 }
 
 function detailBlock(title, content) {
-  return `<section class="detail-block"><h3>${escapeHtml(title)}</h3><pre class="code-block">${escapeHtml(content || "—")}</pre></section>`;
+  return `<section class="detail-block"><h3>${escapeHtml(title)}</h3><pre class="code-block">${escapeHtml(content ?? "—")}</pre></section>`;
 }
 
 function closeDetail() {

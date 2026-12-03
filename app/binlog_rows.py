@@ -467,7 +467,7 @@ def _epoch_us(text: str) -> int:
 
 # Two files' spans that touch within this tolerance are one run (RDS writes the end of one file and the start of the
 # next with the same second); a file with an empty span (one transaction, begin = end) covers one second.
-COVER_TOLERANCE_US = 2_000_000
+COVER_TOLERANCE_US = 0
 POINT_SPAN_US = 1_000_000
 UNFINISHED_STATES = frozenset({"discovered", "failed", "downloading", "downloaded", "parsing", "stored"})
 SETTLED_STATES = frozenset({"skipped", "superseded"})
@@ -508,6 +508,7 @@ def _subtract(intervals: list[list[int]], cuts: list[list[int]]) -> list[list[in
 
 def _span(item: dict[str, Any]) -> tuple[int, int]:
     lo, hi = int(item["lo"]), int(item["hi"])
+    if hi < lo:raise RawBinlogError("源目录时间倒置，无法证明覆盖", "INVALID_SOURCE_INTERVAL")
     return (lo, hi) if hi > lo else (lo, lo + POINT_SPAN_US)
 
 
@@ -530,19 +531,12 @@ def coverage_runs(files: Iterable[dict[str, Any]], ingested: set[str],
     ordered = [f for f in sorted(files, key=lambda f: (f["lo"], f["hi"], f["id"]))
                if str(f.get("state") or "") not in SETTLED_STATES]
     good = [f for f in ordered if f["id"] in ingested]
-    by_host: dict[str, list[tuple[int, int]]] = {}
-    for item in good:
-        by_host.setdefault(str(item.get("host") or ""), []).append(_span(item))
     raw_gaps: list[dict[str, Any]] = []
-    others_of: dict[str, list[list[int]]] = {}
     for item in ordered:
         if item["id"] in ingested:
             continue
-        host = str(item.get("host") or "")
-        others = others_of.get(host)
-        if others is None:
-            others = others_of[host] = _union(
-                [span for other, spans in by_host.items() if other != host for span in spans], COVER_TOLERANCE_US)
+        # Equal wall-clock windows from another host do not prove equal GTIDs.
+        others = []
         state = str(item.get("state") or "")
         reason = ("source_missing" if state == "unavailable" else
                   "collecting" if state in UNFINISHED_STATES else "pending")
@@ -599,8 +593,10 @@ def coverage_note(summary: dict[str, Any]) -> str:
     gaps = summary.get("gaps") or []
     requested = summary.get("requested_us") or 0
     covered = summary.get("covered_us") or 0
+    if not gaps and requested > 0 and covered == requested:
+        return "目录覆盖时段已入库并检索；不是全库执行历史"
     if not gaps:
-        return "所选区间已完整入库并检索"
+        return "覆盖证据不足，不能判定完整"
     counts: dict[str, int] = {}
     for gap in gaps:
         counts[gap["reason"]] = counts.get(gap["reason"], 0) + 1
@@ -618,14 +614,14 @@ def ch_array(values: Iterable[str]) -> str:
 
 
 def keyword_conditions(query: dict[str, Any], params: dict[str, Any]) -> str:
-    """Terms are whitespace separated (max 20), case-insensitive, AND/OR by keyword_mode.
+    """Terms are whitespace separated, case-insensitive, AND/OR by keyword_mode.
 
     - pure [a-z0-9] term: whole-token match served by the text index;
     - term with separators or non-ASCII characters that still contains [a-z0-9] runs
       (``shop_id``, ``订单157683``): index prefilter on those tokens plus the exact sequence;
     - term without any [a-z0-9] run (e.g. pure Chinese): bounded substring scan.
     """
-    terms = str(query.get("keyword") or "").strip().lower().split()[:20]
+    terms = str(query.get("keyword") or "").strip().lower().split()
     if not terms:
         return ""
     clauses = []
@@ -653,17 +649,22 @@ def memory_limited(exc: BaseException) -> bool:
 
 
 def keyword_uses_scan(query: dict[str, Any]) -> bool:
-    return any(not TOKEN.findall(t) for t in str(query.get("keyword") or "").strip().lower().split()[:20])
+    return any(not TOKEN.findall(t) for t in str(query.get("keyword") or "").strip().lower().split())
 
 
 def primary_key_condition(query: dict[str, Any], params: dict[str, Any], row_image_key: str | None,
                           *, archived: bool = False) -> str:
     exact = query.get("exact")
-    if not isinstance(exact, dict) or str(exact.get("kind") or "").upper() != "PRIMARY_KEY":
+    if not exact:
         return ""
+    if not isinstance(exact, dict) or str(exact.get("kind") or "").upper() != "PRIMARY_KEY":
+        raise RawBinlogError("不支持此精确查询类型", "INDEX_QUERY_UNSUPPORTED")
     if not row_image_key:
         raise RawBinlogError("该表未登记主键列，不能按主键精确查询；可改用关键词", "INDEX_QUERY_UNSUPPORTED")
-    value = str(exact.get("value") or "").strip()
+    raw_value = exact.get("value")
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (str, int)):
+        raise RawBinlogError("主键值必须是字符串或整数", "INVALID_QUERY")
+    value = str(raw_value)
     if not value:
         raise RawBinlogError("主键值不能为空", "INVALID_QUERY")
     params.update(pk_key=row_image_key, pk_raw=value, pk_quoted=json.dumps(value, ensure_ascii=False))
@@ -702,7 +703,10 @@ def build_query(query: dict[str, Any], start: int, end: int, *, row_image_key: s
         "event_date BETWEEN toDate({d0:String}) AND toDate({d1:String})",
         "event_epoch_us BETWEEN {lo:Int64} AND {hi:Int64}",
     ]
-    ops = [str(v).upper() for v in query.get("operations") or [] if str(v).strip()]
+    requested_ops = query.get("operations") or []
+    if not isinstance(requested_ops, (list, tuple)):
+        raise RawBinlogError("操作条件必须是数组", "INVALID_QUERY")
+    ops = [str(v).upper() for v in requested_ops if str(v).strip()]
     if ops:
         params["ops"] = ch_array(ops)
         where.append("has({ops:Array(String)}, operation)")
@@ -722,8 +726,7 @@ def build_query(query: dict[str, Any], start: int, end: int, *, row_image_key: s
     else:
         columns, source = ', '.join(RESULT_COLUMNS), ROWS_TABLE
     sql = (f"SELECT {columns} FROM {source} WHERE " + " AND ".join(where)
-           + " ORDER BY event_epoch_us DESC, end_position DESC, row_index DESC"
-           + (", event_id DESC" if archived else ""))
+           + " ORDER BY event_epoch_us DESC, source_file_id DESC, end_position DESC, row_index DESC, event_id DESC")
     return sql, params, limit, offset
 
 
@@ -747,9 +750,10 @@ def render_sql(row: dict[str, Any]) -> str:
     def image(text: Any) -> dict[str, Any]:
         try:
             value = json.loads(text) if text else {}
-        except (TypeError, ValueError):
-            return {}
-        return value if isinstance(value, dict) else {}
+        except (TypeError, ValueError) as exc:
+            raise ValueError('invalid row image JSON') from exc
+        if not isinstance(value, dict):raise ValueError('row image is not an object')
+        return value
     before, after = image(row.get("before_json")), image(row.get("after_json"))
     op = str(row.get("operation") or "").upper()
     pairs = lambda data, sep: sep.join(f"`{k}` = {_literal(v)}" for k, v in data.items())
@@ -766,13 +770,16 @@ def render_sql(row: dict[str, Any]) -> str:
 def encode_locator(row: dict[str, Any]) -> str:
     payload = json.dumps([row["instance_id"], row["database_name"], row["table_name"],
                           int(row["event_epoch_us"]), row["event_id"]], separators=(",", ":"), ensure_ascii=False)
-    return "ch:" + base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
+    if row.get('sql_kind') == 'CORE_HISTORY':
+        payload = json.dumps([row['instance_id'], row['database_name'], row['table_name'],
+                              int(row['event_epoch_us']), row['change_id']], separators=(',',':'), ensure_ascii=False)
+    return ("chc:" if row.get('sql_kind') == 'CORE_HISTORY' else "ch:") + base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
 
 
 def decode_locator(locator: str) -> tuple[str, str, str, int, str] | None:
-    if not str(locator or "").startswith("ch:"):
+    if not str(locator or "").startswith(("ch:", "chc:")):
         return None
-    text = locator[3:]
+    text = locator.split(':',1)[1]
     try:
         value = json.loads(base64.urlsafe_b64decode(text + "=" * (-len(text) % 4)))
         instance, database, table, epoch, event_id = value
@@ -783,16 +790,33 @@ def decode_locator(locator: str) -> tuple[str, str, str, int, str] | None:
 
 def present(row: dict[str, Any], statements: dict[int, str]) -> dict[str, Any]:
     out = dict(row)
-    epoch = int(out.get("event_epoch_us") or 0)
+    raw_epoch = out.get("event_epoch_us")
+    epoch = int(raw_epoch) if raw_epoch is not None else None
     out["event_epoch_us"] = epoch
-    out["event_time_utc"] = datetime.fromtimestamp(epoch / 1e6, UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    out["event_time_utc"] = (datetime.fromtimestamp(epoch // 1_000_000, UTC).strftime("%Y-%m-%dT%H:%M:%S")
+                             + f'.{epoch % 1_000_000:06d}Z') if epoch is not None else None
+    day = out['event_time_utc'][:10] if epoch is not None else None
     rq_hash = int(out.pop("row_query_hash", 0) or 0)
     archived = out.get('sql_kind') in ('LAST_CHANGE', 'CORE_HISTORY')
-    out["row_query"] = statements.get(rq_hash, "") if rq_hash and not archived else ""
-    out["sql_text"] = "" if archived else render_sql(out)
+    text = statements.get((day,rq_hash), statements.get(rq_hash,'')) if rq_hash and not archived else ''
+    out['row_query'] = text if isinstance(text,str) else ''
+    expired = day is not None and (datetime.now(UTC).date()-datetime.fromisoformat(day).date()).days >= 2
+    out['original_sql_state'] = ('not_retained_in_this_layer' if archived else 'available_prefix' if text else
+        'read_failed' if statements.get('_error') else 'ambiguous' if text is None else
+        'not_recorded' if not rq_hash else 'expired' if expired else 'missing_dictionary')
+    out['original_sql_source'] = 'RowsQuery dictionary; UTC event date + 2 days'
+    out['original_sql_complete'] = None
+    out['sql_replayable'] = False
+    out['row_image_state'] = 'retained_columns_only' if archived else 'available'
+    try:
+        out["sql_text"] = "" if archived else render_sql(out)
+    except ValueError:
+        out['sql_text'] = '';out['row_image_state'] = 'invalid'
     if not out.get("sql_kind"):
         out["sql_kind"] = "PSEUDO"
-    out["event_locator"] = encode_locator(out)
+    out['evidence_granularity'] = ('column_change' if out['sql_kind']=='CORE_HISTORY' else
+        'last_effective_change' if out['sql_kind']=='LAST_CHANGE' else 'row_event')
+    out["event_locator"] = encode_locator(out) if epoch is not None else None
     return out
 
 
@@ -880,10 +904,9 @@ class BinlogRows:
                "WHERE instance_id = ?")
         args: list[Any] = [instance]
         if start is not None and end is not None:
-            # A low-traffic instance rotates its binlog every few hours; three days covers any file reaching into the window.
-            lo = datetime.fromtimestamp(start / 1e6 - 3 * 86400, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            lo = datetime.fromtimestamp(start // 1_000_000, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             hi = datetime.fromtimestamp(end / 1e6, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-            sql += " AND log_begin_utc >= ? AND log_begin_utc <= ?"
+            sql += " AND log_end_utc >= ? AND log_begin_utc <= ?"
             args += [lo, hi]
         out = []
         with self.metadata.connection() as conn:
@@ -892,8 +915,8 @@ class BinlogRows:
                     continue
                 try:
                     lo_us, hi_us = _epoch_us(row["log_begin_utc"]), _epoch_us(row["log_end_utc"])
-                except ValueError:
-                    continue
+                except (ValueError,TypeError) as exc:
+                    raise RawBinlogError("源目录时间无效，覆盖未知", "INVALID_SOURCE_INTERVAL") from exc
                 if start is not None and end is not None and (hi_us < start or lo_us > end):
                     continue
                 out.append({"id": row["id"], "lo": lo_us, "hi": hi_us, "state": row["state"],
@@ -948,7 +971,16 @@ class BinlogRows:
             configured = core_history.scope(getattr(getattr(self, 'metadata', None), 'path', None), query.get('instance'))
             if configured:
                 return core_history.routed(self, query, start, end, bound, configured, control=control)
-        return self._query_full(query, start, end, control=control)
+        result = self._query_full(query, start, end, control=control)
+        if start < bound and not result.get('last_change_windows'):
+            gap = {'start':start,'end':min(end,bound-1),'reason':'行明细已逾期且此实例未覆盖列语义','files':0}
+            result['coverage_gaps'].insert(0,gap)
+            result['coverage_gap_count'] += 1
+            result['exact_index_complete'] = False
+            result['covered_intervals'] = [[max(a,bound),b] for a,b in result['covered_intervals'] if b>bound]
+            result['covered_us'] = sum(b-a for a,b in result['covered_intervals'])
+            result['coverage_note'] = coverage_note({'gaps':result['coverage_gaps'],'requested_us':result['requested_us'],'covered_us':result['covered_us']})
+        return result
 
     def _query_full(self, query: dict[str, Any], start: int, end: int, *, control: Any | None = None) -> dict[str, Any]:
         database, table = str(query.get("database") or "").strip(), str(query.get("table") or "").strip()
@@ -1037,13 +1069,17 @@ class BinlogRows:
         if not hashes:
             return {}
         days = sorted({datetime.fromtimestamp(int(r["event_epoch_us"]) / 1e6, UTC).date().isoformat() for r in rows})
-        found = self.ch.rows(
-            f"SELECT row_query_hash, any(row_query) AS row_query FROM {STATEMENTS_TABLE} "
-            "WHERE event_date IN (SELECT arrayJoin(JSONExtract({days:String}, 'Array(Date)'))) "
-            "AND row_query_hash IN (SELECT arrayJoin(JSONExtract({h:String}, 'Array(UInt64)'))) GROUP BY row_query_hash",
-            params={"days": json.dumps(days), "h": json.dumps(hashes)},
-            settings={"max_execution_time": 30, "max_threads": 4}, timeout=40)
-        return {int(r["row_query_hash"]): r["row_query"] for r in found}
+        try:
+            found = self.ch.rows(
+                f"SELECT event_date, row_query_hash, any(row_query) AS row_query, uniqExact(row_query) AS variants FROM {STATEMENTS_TABLE} "
+                "WHERE event_date IN (SELECT arrayJoin(JSONExtract({days:String}, 'Array(Date)'))) "
+                "AND row_query_hash IN (SELECT arrayJoin(JSONExtract({h:String}, 'Array(UInt64)'))) GROUP BY event_date, row_query_hash",
+                params={"days": json.dumps(days), "h": json.dumps(hashes)},
+                settings={"max_execution_time": 30, "max_threads": 4}, timeout=40)
+        except RawBinlogError:
+            return {'_error': 'dictionary_read_failed'}
+        return {(str(r['event_date']),int(r['row_query_hash'])):
+                r['row_query'] if int(r['variants'])==1 else None for r in found}
 
     # -- detail ---------------------------------------------------------------
     def detail(self, locator: str) -> dict[str, Any] | None:
@@ -1056,10 +1092,23 @@ class BinlogRows:
             if configured:
                 span, keys = core_history.source_span(self.metadata.path, configured, database, table)
                 if span and span[0] <= epoch <= span[1]:
-                    sql, params = core_history.statement({'instance': instance, 'database': database, 'table': table}, epoch, epoch, keys, change_id=event_id)
-                    result = self.ch.rows(sql + ' LIMIT 1', params=params, settings=core_history.SETTINGS, timeout=22)
+                    by_column = locator.startswith('chc:')
+                    identity = {'change_id':event_id} if by_column else {'event_id':event_id}
+                    sql, params = core_history.statement({'instance': instance, 'database': database, 'table': table}, epoch, epoch, keys, **identity)
+                    result = self.ch.rows(sql, params=params, settings=core_history.SETTINGS, timeout=22)
                     if result:
-                        return present(core_history.present(result[0]), {})
+                        if by_column and len(result)!=1:raise RawBinlogError('列链接命中冲突记录','CORE_HISTORY_UNAVAILABLE')
+                        visible = [core_history.present(r) for r in result]
+                        out = present(visible[0], {})
+                        if not by_column:
+                            if len({r['column'] for r in result})!=len(result):raise RawBinlogError('原事件有重复列证据','CORE_HISTORY_UNAVAILABLE')
+                            for side in ('before','after'):
+                                pieces = [r[side+'_json'][1:-1] for r in visible if r[side+'_json']]
+                                out[side+'_json'] = '{'+','.join(pieces)+'}' if pieces else ''
+                            out['retained_column_count'] = len(result)
+                            out['change_ids'] = [r['change_id'] for r in result]
+                            out['event_locator'] = locator
+                        return out
                 raise RawBinlogError('此旧链接不对应已覆盖的列审计记录，请重新按库表查询', 'EVENT_DETAIL_NOT_RETAINED')
         windows = self._archive_windows(instance, database, table)
         window = next((w for w in windows if last_change.intersects(w, epoch, epoch)), None)

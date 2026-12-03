@@ -32,7 +32,7 @@ def collector_health(app):
     for kind, attr in [('general_log','general_logs'), ('slow_log','slow_logs')]:
         for c in getattr(app,attr,[]):
             state=c.status()
-            add(kind,state.get('instanceId',''),state.get('enabled',False),state.get('lastPollUtc'),state.get('lastError'),getattr(c,'_thread',None),max(900,getattr(c.config,'poll_seconds',120)*3))
+            add(kind,state.get('instanceId',''),state.get('enabled',False),state.get('lastPollUtc'),state.get('lastError') or ('incomplete_window' if state.get('lastWindowTruncated') or state.get('lastWindowInvalidRecords') else ''),getattr(c,'_thread',None),max(900,getattr(c.config,'poll_seconds',120)*3))
     for name in ('mongo','redis','starrocks'):
         engine=getattr(app,name,None)
         if engine is None:continue
@@ -60,7 +60,7 @@ def collector_health(app):
     if audit is not None:
         state=audit.status()
         lanes.append(dict(kind='audit_delivery',state=state.get('status','unknown'),ok=state.get('status')=='ok',scope='event_driven_last_receive_not_source_completeness'))
-    return dict(ok=all(l['ok'] for l in lanes), lanes=lanes, generated_at=datetime.now(UTC).isoformat())
+    return dict(ok=all(l['ok'] for l in lanes), lanes=lanes, scope='collector readiness; detail continuity is /api/sync/health', generated_at=datetime.now(UTC).isoformat())
 
 
 class UnavailableEngine:

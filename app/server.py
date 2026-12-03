@@ -1118,7 +1118,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         if len(raw) != length:
             raise ValueError('请求体未完整接收')
-        value = json.loads(raw.decode("utf-8")) if raw else {}
+        def unique_fields(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:raise ValueError('请求 JSON 包含重复字段')
+                result[key] = value
+            return result
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields) if raw else {}
         if not isinstance(value, dict):
             raise ValueError("请求 JSON 必须是对象")
         return value
@@ -1306,8 +1312,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                     data.append(item)
                     guards.append(guard)
                 rows = self.app.rows_ingest_health(guards, [item["instanceId"] for item in data])
-                ok = all(item["ok"] for item in data) and rows.get("ok", True)
-                self._json({"ok": ok, "data": data, "rows": rows}, 200 if ok else 503)
+                from .audit_status import detail_health
+                details = detail_health(self.app.metadata.path, [item['instanceId'] for item in data])
+                ok = all(item["ok"] for item in data) and rows.get("ok", True) and details['ok']
+                self._json({"ok": ok, "data": data, "rows": rows, "details": details}, 200 if ok else 503)
             elif parsed.path == "/api/settings":
                 settings = self.app.metadata.load_settings()
                 self._json(
@@ -1372,7 +1380,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 if result is None and getattr(self.app, "slow_tails", None) is not None:
                     # A statement of the last minutes may exist only in the live tail.
                     result = self.app.slow_tails.event_detail(event_id, instance)
-                if result is None and locator.startswith('ch:') and self.app.storage.binlog_rows is not None:
+                if result is None and locator.startswith(('ch:', 'chc:')) and self.app.storage.binlog_rows is not None:
                     result = self.app.storage.binlog_rows.detail(locator)
                 if result is None and locator.startswith('raw:'):
                     result = self.app.storage.raw_event_index.detail(event_id, locator, instance)

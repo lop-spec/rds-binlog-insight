@@ -25,16 +25,16 @@ on:
         default: false
   push:
     tags:
-      - v1.42.16-rawoss
+      - v1.42.17-rawoss
 
 permissions:
   contents: read
   packages: write
 
 env:
-  VERSION: 1.42.16-rawoss
-  LOCAL_IMAGE: local/rds-binlog-insight:1.42.16-rawoss
-  LOCAL_CLICKHOUSE_IMAGE: local/rds-binlog-insight-clickhouse:1.42.16-rawoss
+  VERSION: 1.42.17-rawoss
+  LOCAL_IMAGE: local/rds-binlog-insight:1.42.17-rawoss
+  LOCAL_CLICKHOUSE_IMAGE: local/rds-binlog-insight-clickhouse:1.42.17-rawoss
 
 jobs:
   recovery-isolation:
@@ -137,6 +137,9 @@ jobs:
           tags: |
             ${{ env.LOCAL_IMAGE }}
             ${{ env.GHCR_IMAGE }}:${{ env.VERSION }}
+          labels: |
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -184,6 +187,7 @@ jobs:
             tests.test_raw_event_index \
             tests.test_binlog_rows \
             tests.test_binlog_core_history \
+            tests.test_audit_trust \
             tests.test_binlog_last_change \
             tests.test_sync_lifecycle \
             tests.test_rds_download \

@@ -206,7 +206,7 @@ class BatchQueryTests(unittest.TestCase):
         with patch('app.raw_binlog_query.decode', side_effect=decode), \
              patch.object(storage.exact_index, 'primary_key_match', return_value=None):
             with self.assertRaises(RawBinlogError) as caught:
-                storage.query_events_tiered({'source': 'binlog', 'exact': {'value': '1'}}, Settings(), Mock())
+                storage.query_events_tiered({'source': 'binlog', 'exact': {'kind':'PRIMARY_KEY','value': '1'}}, Settings(), Mock())
         self.assertEqual(caught.exception.code, 'EXACT_SCHEMA_UNKNOWN')
         self.assertEqual(closed, [True])
 

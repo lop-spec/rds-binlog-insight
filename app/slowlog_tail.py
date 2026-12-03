@@ -242,9 +242,10 @@ class NodeTail:
         events, _observed = build_slow_events(records, instance_id=self.config.instance_id, default_node_id=self.config.node_id,
                                               exclude_accounts=self.config.exclude_accounts, seen_ids=known)
         window_start_us = low_ms * 1000
-        stamps = [_count(record.get("Timestamp")) * 1000 for record in records if _count(record.get("Timestamp"))]
+        from .slow_log_collector import _epoch_us
+        stamps = [stamp for record in records if (stamp := _epoch_us(record)) > 0]
         # The answer is newest first, so a capped read lacks its oldest part: it only vouches for what it reached.
-        reached_us = max(window_start_us, min(stamps, default=window_start_us)) if capped else window_start_us
+        reached_us = max(window_start_us, min(stamps, default=high_ms*1000)) if capped else window_start_us
         cutoff_us = int((started - RETAIN_SECONDS) * 1_000_000)
         continuous = (bool(previous_start) and started - previous_start <= window - PUBLISH_GUARD_SECONDS
                       and (not capped or reached_us <= int((previous_start - PUBLISH_GUARD_SECONDS) * 1_000_000)))
@@ -269,6 +270,7 @@ class NodeTail:
                         "sample_sql": str(detail.get("sample") or "")[:SQL_KEEP_CHARS], "first_seen_us": item.start_us,
                         "last_seen_us": item.start_us}
                 else:
+                    profile["first_seen_us"] = min(int(profile["first_seen_us"]), item.start_us)
                     profile["last_seen_us"] = max(int(profile["last_seen_us"]), item.start_us)
             cutoff_us = self._prune(cutoff_us)
             # One stretch of coverage: it starts where the first window started, restarts when two scans were too far apart for

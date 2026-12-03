@@ -169,6 +169,7 @@ def _epoch_us(record: dict[str, Any]) -> int:
             parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         except ValueError:
             return 0
+    if parsed.tzinfo is None:return 0
     return int(parsed.timestamp() * 1_000_000)
 
 
@@ -629,6 +630,7 @@ class SlowLogCollector:
         oldest_us = 0
         page = 1
         truncated = False
+        invalid_records = 0
         while not self._stop.is_set():
             if page > _MAX_PAGES:
                 truncated = True
@@ -645,17 +647,20 @@ class SlowLogCollector:
             data = response.get("Data")
             if not isinstance(data, dict):
                 data = response
-            items = data.get("Logs") or []
+            items = data.get("Logs")
+            if not isinstance(items,list):raise ValueError("DAS slow-log response missing Logs array")
             response_node_id = str(data.get("NodeId") or self.config.node_id).strip()
             records: list[dict[str, Any]] = []
             for item in items:
                 if not isinstance(item, dict):
+                    invalid_records += 1
                     continue
                 record = dict(item)
                 node_id = str(record.get("NodeId") or response_node_id).strip()
                 if node_id:
                     record["NodeId"] = node_id
                 records.append(record)
+            invalid_records += sum(not r.get("SQLText") or _epoch_us(r)<=0 for r in records)
             record_count += len(records)
             page_oldest = min((value for value in map(_epoch_us, records) if value > 0), default=0)
             if page_oldest and (not oldest_us or page_oldest < oldest_us):
@@ -667,6 +672,7 @@ class SlowLogCollector:
                 break
             page += 1
 
+        truncated = truncated or self._stop.is_set()
         if events:
             try:
                 existing_ids = self.storage.slowlog_existing_event_ids(
@@ -696,24 +702,15 @@ class SlowLogCollector:
         else:
             self._set_status(lastBatchRows=0)
         self._seen_ids = observed_ids
-        self._set_status(lastWindowTruncated=truncated, lastWindowPages=page,
+        self._set_status(lastWindowTruncated=truncated, lastWindowPages=page, lastWindowInvalidRecords=invalid_records,
                          replayCoverage='partial_page_limit' if truncated else 'bounded_replay_not_source_complete',
                          replayOldestEpochUs=oldest_us)
-        # The answer is newest first. When the page cap cut it, the oldest records are the ones missing: if the oldest one read
-        # is not later than the old watermark, everything the watermark was waiting for was read and only the replay was cut.
-        reached_old_watermark = not truncated or (0 < oldest_us <= int(forward_start * 1_000_000))
+        # DAS does not promise chronological ordering. A page cap, stop, or
+        # malformed record never certifies the unread remainder of the window.
+        reached_old_watermark = not truncated and invalid_records == 0
         self._tune_window(record_count, forward_end - query_start, forward_end - forward_start, truncated, reached_old_watermark)
-        # DAS 的 OrderBy 不支持按时间排序，拿不到"最后一条的时间"，所以水位线按
-        # 前向窗口末尾推进。读到的最老一条还晚于旧水位线时不推进，下一轮用更短的前向窗口重来。
         if not reached_old_watermark:
             return watermark_epoch_us, len(events)
-        if truncated:
-            LOGGER.warning(
-                "慢日志回放窗口被页数上限截断(只回放到最近 %.0f 分钟)，新部分已读全，水位线照常推进：instance=%s node=%s",
-                (forward_end - oldest_us / 1_000_000) / 60,
-                self.config.instance_id,
-                self.config.node_id or "(默认)",
-            )
         return int(forward_end * 1_000_000), len(events)
 
     def _tune_window(self, records: int, window_seconds: float, forward_seconds: float, truncated: bool, reached: bool) -> None:

@@ -239,8 +239,8 @@ class SlowLogPageCapTests(unittest.TestCase):
             with patch("app.slow_log_collector._MAX_PAGES", 5), patch("app.slow_log_collector.time.time", return_value=self.NOW):
                 with self.assertLogs("app.slow_log_collector", level="WARNING") as logs:
                     advanced, _count = collector._poll_once(watermark)
-            self.assertGreater(advanced, watermark)  # everything newer than the old watermark was read
-            self.assertTrue(any("回放窗口被页数上限截断" in line for line in logs.output))
+            self.assertEqual(advanced, watermark)  # API ordering is not a completeness guarantee
+            self.assertTrue(any("页数触顶" in line for line in logs.output))
             self.assertEqual(len(client.calls), 5)
             self.assertLess(collector._replay_now, collector.config.replay_seconds)  # the next replay window is shorter
 

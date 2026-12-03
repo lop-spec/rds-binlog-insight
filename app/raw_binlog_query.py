@@ -183,6 +183,8 @@ def matches(storage, row, query, start, end, schema_cache):
     if not start <= int(row.get('event_epoch_us') or 0) <= end:
         return False
     exact = query.get('exact')
+    if exact and (not isinstance(exact,dict) or str(exact.get('kind','')).upper()!='PRIMARY_KEY'):
+        raise RawBinlogError('不支持此精确查询类型','INDEX_QUERY_UNSUPPORTED')
     for key, columns in (
         ('instance', ('instance_id',)), ('database', ('database_name',)), ('table', ('table_name',)),
         ('connection', ('connection_id', 'connection_name')), ('account', ('database_account',)), ('status', ('execution_status',))):
@@ -199,9 +201,9 @@ def matches(storage, row, query, start, end, schema_cache):
     transaction = str(query.get('transaction') or '').strip()
     if transaction and transaction not in {row.get('transaction_id'), row.get('gtid')}:
         return False
-    terms = str(query.get('keyword') or '').strip().lower().split()[:20]
+    terms = str(query.get('keyword') or '').strip().lower().split()
     if terms:
-        text = [str(row.get(k) or '').lower() for k in ('sql_text', 'before_json', 'after_json', 'transaction_id',
+        text = [str(row.get(k) or '').lower() for k in ('sql_text', 'row_query', 'before_json', 'after_json', 'transaction_id',
                  'source_file_name', 'connection_name', 'database_account', 'error_message')]
         checks = [any(t in value for value in text) for t in terms]
         if not (any(checks) if str(query.get('keyword_mode')).upper() == 'OR' else all(checks)):
@@ -215,11 +217,11 @@ def matches(storage, row, query, start, end, schema_cache):
 
 
 def query_raw(storage, archive, query, start, end, plan, control=None, limit_cap=1000):
+    limit = min(max(int(query.get('limit') or 100), 1), limit_cap)
+    offset = min(max(int(query.get('offset') or 0), 0), 100_000)
     if not storage.raw_binlogs.query_lock.acquire(blocking=False):
         raise RawBinlogError('已有原始 Binlog 查询运行中，请稍后重试', 'RAW_QUERY_BUSY')
     budget = Budget(control)
-    limit = min(max(int(query.get('limit') or 100), 1), limit_cap)
-    offset = min(max(int(query.get('offset') or 0), 0), 100_000)
     keep = limit+offset+1
     # Bound retained results independently from potentially large candidate files.
     if keep > 2000:
@@ -254,7 +256,7 @@ def query_raw(storage, archive, query, start, end, plan, control=None, limit_cap
                 control.advance()
         rows = [r for _, _, r in sorted(heap, reverse=True)]
         LOGGER.info('RAW_QUERY_COMPLETE files=%s range_requests=%s bytes=%s matches=%s', len(plan['raw']), budget.requests, budget.bytes, sequence)
-        return dict(rows=rows, has_more=sequence>keep, candidate_binlogs=plan['candidate_files'],
+        return dict(rows=rows, has_more=sequence>limit+offset, candidate_binlogs=plan['candidate_files'],
                     range_requests=budget.requests, range_bytes=budget.bytes,
                     raw_matches=sequence, tiers_used=['raw-binlog-oss'])
     finally:
