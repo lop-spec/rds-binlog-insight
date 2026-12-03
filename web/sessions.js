@@ -464,13 +464,14 @@ function readSessionWatchNode(watch, slot) {
       if (data.instance_id !== watch.instance || !result) throw new Error("没有读到所选节点");
       if (sessionWatchCurrent(watch)) slot.result = result;
     } catch (error) {
-      if (sessionWatchCurrent(watch)) slot.result = {...slot.label, status: "error", message: error.message};
+      if (sessionWatchCurrent(watch)) slot.result = {...slot.label, status: "error", code: error.code, message: error.message};
     }
     if (sessionWatchCurrent(watch)) queueSessionWatchRender(watch);
   })().finally(() => {
     slot.pending = slot.controller = null;
     if (!sessionWatchCurrent(watch)) return;
-    const interval = slot.result?.source === "mysql" ? SESSION_REFRESH_MS : SESSION_DAS_REFRESH_MS;
+    const fast = slot.result?.source === "mysql" || slot.result?.code === "SESSION_NODE_BUSY";
+    const interval = fast ? SESSION_REFRESH_MS : SESSION_DAS_REFRESH_MS;
     // Healthy nodes have their own timers and do not wait for fallback reads.
     const expand = compact && sessionsState.tab === "all" && slot.result?.session_scope === "active";
     slot.timer = setTimeout(() => readSessionWatchNode(watch, slot), expand ? 0 : Math.max(0, interval - (performance.now() - started)));

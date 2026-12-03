@@ -47,7 +47,7 @@ from .credentials import (
     save_credential,
 )
 from .general_log_collector import GeneralLogCollector, GeneralLogConfig
-from .live_sessions import LiveSessions, LiveSessionsError
+from .live_sessions import MAX_DIRECT_READS, LiveSessions, LiveSessionsError
 from .mongo_sessions import MongoNodeBook, is_mongo
 from .session_collector import SessionCollector, load_config as load_session_retention
 from .session_service import SessionRequestError, SessionService
@@ -985,6 +985,9 @@ class AppHTTPServer(ThreadingHTTPServer):
         self.trusted_networks = load_networks(getattr(application, 'data_dir', data_root()))
         self._request_slots = threading.BoundedSemaphore(32)
         self.analysis_slots = threading.BoundedSemaphore(2)
+        # A visible MySQL watch reads one registered node per request. Keep it out of the heavy analysis queue,
+        # with the same upper bound as the existing direct-read fanout. Bulk requests keep the original admission.
+        self.session_node_slots = threading.BoundedSemaphore(MAX_DIRECT_READS)
         super().__init__(address, RequestHandler)
 
     def get_request(self):
@@ -1178,20 +1181,26 @@ class RequestHandler(BaseHTTPRequestHandler):
             shutil.copyfileobj(handle, self.wfile, length=1024 * 1024)
 
     def do_GET(self) -> None:
-        path = urllib.parse.urlsplit(self.path).path
+        url = urllib.parse.urlsplit(self.path)
+        path = url.path
         if path.startswith('/api/') and not self._require_access():
             return
         expensive = path in {'/api/slowlog-impact', '/api/mongo/investigate', '/api/mongo/analytics',
                              '/api/redis/investigate', '/api/starrocks/query', '/api/starrocks/metrics',
                              '/api/sessions', '/api/live-sessions'}
-        if expensive and not self.server.analysis_slots.acquire(blocking=False):
-            self._error(429, 'ANALYSIS_BUSY', '分析并发已满，请稍后重试')
+        single_node = (path == '/api/sessions' and bool(_query_value(urllib.parse.parse_qs(url.query), 'nodeId').strip()))
+        gate = self.server.session_node_slots if single_node else self.server.analysis_slots if expensive else None
+        if gate is not None and not gate.acquire(blocking=False):
+            if single_node:
+                self._error(429, 'SESSION_NODE_BUSY', '节点会话读取繁忙，稍后重试')
+            else:
+                self._error(429, 'ANALYSIS_BUSY', '分析并发已满，请稍后重试')
             return
         try:
             self._get()
         finally:
-            if expensive:
-                self.server.analysis_slots.release()
+            if gate is not None:
+                gate.release()
 
     def _get(self) -> None:
         if not self._valid_host():

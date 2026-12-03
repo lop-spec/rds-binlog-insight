@@ -382,6 +382,48 @@ class SessionEndpointTests(unittest.TestCase):
             self.assertEqual((got, body["error"]["code"]), (status, code), query)
         self.assertEqual(sessions.calls, [])
 
+    def test_node_reads_have_room_for_all_direct_nodes_without_consuming_analysis_slots(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from app.live_sessions import MAX_DIRECT_READS
+
+        both = threading.Barrier(MAX_DIRECT_READS + 1, timeout=4)
+        release = threading.Event()
+
+        class HeldSessions(FakeSessions):
+            def overview(self, instance, node_id, thresholds, source="auto", *, scope="all"):
+                both.wait()
+                if not release.wait(4):
+                    raise RuntimeError("test did not release the node requests")
+                return {"node": node_id}
+
+        with AppHTTPServer(("127.0.0.1", 0), self.app(HeldSessions())) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            self.addCleanup(worker.join, 2)
+            base = f"http://127.0.0.1:{server.server_address[1]}/api/sessions?instance=rm-x"
+
+            def request(path=""):
+                with urllib.request.urlopen(base + path, timeout=7) as response:
+                    return json.load(response)["data"]
+
+            for _ in range(2):
+                self.assertTrue(server.analysis_slots.acquire(blocking=False))
+            try:
+                with ThreadPoolExecutor(max_workers=MAX_DIRECT_READS) as pool:
+                    reads = [pool.submit(request, f"&nodeId=rn-{idx}&scope=active") for idx in range(MAX_DIRECT_READS)]
+                    try:
+                        both.wait()
+                        for suffix, code in (("", "ANALYSIS_BUSY"), ("&nodeId=rn-extra", "SESSION_NODE_BUSY")):
+                            with self.assertRaises(urllib.error.HTTPError) as returned:
+                                request(suffix)
+                            self.assertEqual(returned.exception.code, 429)
+                            self.assertEqual(json.load(returned.exception)["error"]["code"], code)
+                    finally:
+                        release.set()
+                    self.assertEqual([read.result()["node"] for read in reads], [f"rn-{i}" for i in range(MAX_DIRECT_READS)])
+            finally:
+                server.shutdown()
+
     def test_a_request_the_service_refuses_keeps_its_own_code(self):
         sessions = FakeSessions(SessionRequestError("SESSIONS_UNKNOWN_NODE", "只能查已登记采集慢日志的实例节点"))
         got, body = get_error(self.app(sessions), "/api/sessions?instance=rm-x&nodeId=rn-9")

@@ -86,8 +86,11 @@ class SessionService:
             except LiveSessionsError as exc:
                 return {**label, "status": "error", "code": exc.code.upper(), "message": str(exc)}
 
-        with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_NODES, len(nodes))) as pool:
-            results = list(pool.map(one, nodes))
+        if len(nodes) == 1:
+            results = [one(nodes[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_NODES, len(nodes))) as pool:
+                results = list(pool.map(one, nodes))
         return {"instance_id": instance, "engine": engine, "thresholds": dict(thresholds), "nodes": results,
                 "partial": any(item["status"] != "ok" for item in results), "generated_us": self._wall_us()}
 
