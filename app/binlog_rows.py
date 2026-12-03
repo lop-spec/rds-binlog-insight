@@ -1093,9 +1093,14 @@ class BinlogRows:
                 span, keys = core_history.source_span(self.metadata.path, configured, database, table)
                 if span and span[0] <= epoch <= span[1]:
                     by_column = locator.startswith('chc:')
-                    identity = {'change_id':event_id} if by_column else {'event_id':event_id}
-                    sql, params = core_history.statement({'instance': instance, 'database': database, 'table': table}, epoch, epoch, keys, **identity)
-                    result = self.ch.rows(sql, params=params, settings=core_history.SETTINGS, timeout=22)
+                    source_files = core_history.published_source_files(self.metadata.path, configured, instance, epoch, epoch)
+                    identity = {'change_id':event_id} if by_column else {'legacy_id':event_id}
+                    sql, params = core_history.statement({'instance': instance, 'database': database, 'table': table}, epoch, epoch, keys, source_files=source_files, **identity)
+                    result = self.ch.rows(sql, params=params, settings=core_history.DETAIL_SETTINGS, timeout=22) if source_files else []
+                    if result and not by_column and any(r['change_id']==event_id for r in result):
+                        if any(r['change_id']!=event_id for r in result):
+                            raise RawBinlogError('旧链接同时命中原事件和列标识','CORE_HISTORY_UNAVAILABLE')
+                        by_column = True
                     if result:
                         if by_column and len(result)!=1:raise RawBinlogError('列链接命中冲突记录','CORE_HISTORY_UNAVAILABLE')
                         visible = [core_history.present(r) for r in result]

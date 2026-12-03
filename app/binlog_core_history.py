@@ -79,7 +79,27 @@ def source_span(meta, configured, database, table):
     return span, keys
 
 
-def statement(query, lo, hi, keys, *, change_id=None, event_id=None):
+def published_source_files(meta, configured, instance, lo, hi):
+    """File identities from the sealed catalog AND existing publication markers."""
+    root, _ = configured
+    with closing(sqlite3.connect(meta.as_uri()+'?mode=ro', uri=True, timeout=3)) as db:
+        found = db.execute('''SELECT a.file_id,b.log_file_name FROM raw_binlog_archives a
+            JOIN binlog_files b ON b.id=a.file_id WHERE b.instance_id=?
+            AND a.lo<=? AND a.hi>=? AND a.completed IS NOT NULL''', (instance,hi,lo)).fetchall()
+    ids = []
+    for fid, name in found:
+        if not re.fullmatch(r'[0-9a-f]{64}',fid):
+            raise RawBinlogError('无效的源文件标识','CORE_HISTORY_UNAVAILABLE')
+        path = root/('sample-'+fid)/'published.json'
+        try:marker = load(path)
+        except FileNotFoundError:continue
+        if (marker.get('mode'),marker.get('instance_id'),marker.get('file_id'),marker.get('file')) != ('published',instance,fid,name) or marker.get('expected_rows')!=marker.get('readback_rows'):
+            raise RawBinlogError('列语义发布凭据不一致','CORE_HISTORY_UNAVAILABLE')
+        ids.append(fid)
+    return ids
+
+
+def statement(query, lo, hi, keys, *, change_id=None, event_id=None, legacy_id=None, source_files=None):
     params = {'i': query['instance'], 'd': query['database'], 'b': query['table'], 'lo': lo, 'hi': hi}
     terms = ['instance_id={i:String}', 'database_name={d:String}', 'table_name={b:String}',
              "event_date BETWEEN toDate(fromUnixTimestamp64Micro({lo:Int64}, 'UTC')) AND toDate(fromUnixTimestamp64Micro({hi:Int64}, 'UTC'))",
@@ -90,6 +110,14 @@ def statement(query, lo, hi, keys, *, change_id=None, event_id=None):
     if event_id is not None:
         params['eid'] = event_id
         terms.append('event_id={eid:String}')
+    if legacy_id is not None:
+        params['lid'] = legacy_id
+        terms.append('(event_id={lid:String} OR change_id={lid:String})')
+    if source_files is not None:
+        # Positively restrict to verified files; a missing candidate is never a
+        # reason to fall back to an exhaustive remote payload scan.
+        params['fids'] = '['+','.join(repr(fid) for fid in source_files)+']'
+        terms.append('source_file_id IN {fids:Array(String)}')
     if query.get('transaction'):
         params['tx'] = str(query['transaction'])
         terms.append('(gtid={tx:String} OR transaction_id={tx:String})')
@@ -112,13 +140,20 @@ def statement(query, lo, hi, keys, *, change_id=None, event_id=None):
     clause = ' PREWHERE '+' AND '.join(terms[:5])
     if terms[5:]:
         clause += ' WHERE '+' AND '.join(terms[5:])
-    return (f'SELECT {FIELDS} FROM {TABLE} FINAL'+clause
+    # The detail path rejects physical duplicate/conflicting rows itself. FINAL
+    # would hide them and inhibit the file skipping index.
+    modifier = '' if any(x is not None for x in (change_id,event_id,legacy_id)) else ' FINAL'
+    return (f'SELECT {FIELDS} FROM {TABLE}'+modifier+clause
             +' ORDER BY event_epoch_us DESC, source_file_name DESC, end_position DESC, row_index DESC, change_id DESC'), params
 
 
 SETTINGS = {'max_threads': 1, 'optimize_read_in_order': 0, 'max_final_threads': 1, 'max_memory_usage': 250000000,
             'max_block_size': 2048, 'max_execution_time': 20,
             'remote_filesystem_read_method': 'read', 'allow_prefetched_read_pool_for_remote_filesystem': 0}
+
+
+DETAIL_SETTINGS = {**SETTINGS, 'use_skip_indexes_on_data_read':0,
+                   'ignore_data_skipping_indices':'audit_source_fid'}
 
 
 def present(row):

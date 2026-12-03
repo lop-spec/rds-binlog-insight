@@ -44,6 +44,23 @@ class TrustTests(unittest.TestCase):
         out=rows.present(r,{})
         self.assertEqual(out['event_id'],'event');self.assertEqual(rows.decode_locator(out['event_locator'])[-1],'column')
         self.assertTrue(out['event_locator'].startswith('chc:'));self.assertEqual(out['original_sql_state'],'not_retained_in_this_layer')
+    def test_detail_uses_published_file_filter_and_detects_duplicate_columns(self):
+        r=core.present(dict(self.row(),column='status',before_value='null',after_value='"ok"',before_present=True,after_present=True,redacted=False))
+        b=rows.BinlogRows(SimpleNamespace(path=Path('/fixture/metadata.sqlite3')),Mock())
+        locator=rows.encode_locator(r);epoch=r['event_epoch_us'];fid='a'*64
+        with patch.object(core,'scope',return_value=(Path('/fixture'),{})), patch.object(core,'source_span',return_value=((epoch,epoch),())), patch.object(core,'published_source_files',return_value=[fid]):
+            b.ch.rows.return_value=[r]
+            self.assertEqual(b.detail(locator)['event_id'],'event')
+            sql=b.ch.rows.call_args.args[0];kw=b.ch.rows.call_args.kwargs
+            self.assertNotIn(' FINAL',sql)
+            self.assertIn('source_file_id IN {fids:Array(String)}',sql)
+            self.assertIn(fid,kw['params']['fids'])
+            b.ch.rows.return_value=[r,r]
+            with self.assertRaisesRegex(RawBinlogError,'冲突'):b.detail(locator)
+            with patch.object(core,'published_source_files',return_value=[]):
+                b.ch.rows.reset_mock()
+                with self.assertRaises(RawBinlogError):b.detail(locator)
+                b.ch.rows.assert_not_called()
     def test_zero_whitespace_and_unsupported_exact(self):
         for value in (0,'  id  '):
             p={};rows.primary_key_condition({'exact':{'kind':'PRIMARY_KEY','value':value}},p,'id')
