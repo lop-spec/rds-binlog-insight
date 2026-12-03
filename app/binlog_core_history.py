@@ -140,10 +140,9 @@ def statement(query, lo, hi, keys, *, change_id=None, event_id=None, legacy_id=N
     clause = ' PREWHERE '+' AND '.join(terms[:5])
     if terms[5:]:
         clause += ' WHERE '+' AND '.join(terms[5:])
-    # The detail path rejects physical duplicate/conflicting rows itself. FINAL
-    # would hide them and inhibit the file skipping index.
-    modifier = '' if any(x is not None for x in (change_id,event_id,legacy_id)) else ' FINAL'
-    return (f'SELECT {FIELDS} FROM {TABLE}'+modifier+clause
+    # Read physically verified files directly; FINAL hides duplicate evidence
+    # and defeats effective file pruning on the remote disk.
+    return (f'SELECT {FIELDS} FROM {TABLE}'+clause
             +' ORDER BY event_epoch_us DESC, source_file_name DESC, end_position DESC, row_index DESC, change_id DESC'), params
 
 
@@ -224,9 +223,17 @@ def routed(rows, query, start, end, bound, configured, *, control=None):
             remaining = deadline-time.monotonic()
             if remaining < 1:
                 raise RawBinlogError('列审计查询超时，请缩小范围','QUERY_DEADLINE_EXCEEDED')
-            sql, params = statement(query,a,b,keys)
-            read += rows.ch.rows(sql+f' LIMIT {wanted-len(read)}', params=params, settings={**SETTINGS,'max_execution_time':int(remaining)},timeout=remaining+2)
+            source_files = published_source_files(rows.metadata.path,configured,query['instance'],a,b)
+            if not source_files:
+                raise RawBinlogError('已覆盖区间缺少源文件发布凭据','CORE_HISTORY_UNAVAILABLE')
+            remaining = deadline-time.monotonic()
+            if remaining < 1:
+                raise RawBinlogError('列审计查询超时，请缩小范围','QUERY_DEADLINE_EXCEEDED')
+            sql, params = statement(query,a,b,keys,source_files=source_files)
+            read += rows.ch.rows(sql+f' LIMIT {wanted-len(read)}', params=params, settings={**DETAIL_SETTINGS,'max_execution_time':int(remaining)},timeout=remaining+2)
             if len(read) >= wanted:break
+        if len({(r['source_file_id'],r['change_id']) for r in read}) != len(read):
+            raise RawBinlogError('列审计命中重复证据','CORE_HISTORY_UNAVAILABLE')
         delta = [event(present(r),{}) for r in read[old_offset:]]
         more = len(results)+len(delta)>limit
         results.extend(delta)

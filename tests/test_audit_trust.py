@@ -61,6 +61,20 @@ class TrustTests(unittest.TestCase):
                 b.ch.rows.reset_mock()
                 with self.assertRaises(RawBinlogError):b.detail(locator)
                 b.ch.rows.assert_not_called()
+    def test_covered_history_range_reads_verified_files_and_rejects_physical_duplicates(self):
+        r=dict(self.row(),column='status',source_file_id='a'*64,before_value='null',after_value='"ok"',before_present=True,after_present=True,redacted=False)
+        b=rows.BinlogRows(SimpleNamespace(path=Path('/fixture/metadata.sqlite3')),Mock())
+        t=r['event_epoch_us'];q=dict(instance='fixture',database='demo',table='items',limit=1)
+        with patch.object(core,'source_span',return_value=((t,t),())), patch.object(core,'published_source_files',return_value=[r['source_file_id']]):
+            b.ch.rows.return_value=[r]
+            out=core.routed(b,q,t,t,t+1,(Path('/fixture'),{}))
+            self.assertEqual(out['rows'][0]['change_id'],'column')
+            sql=b.ch.rows.call_args.args[0]
+            self.assertIn('source_file_id IN {fids:Array(String)}',sql)
+            self.assertNotIn(' FINAL',sql)
+            b.ch.rows.return_value=[r,r]
+            with self.assertRaisesRegex(RawBinlogError,'重复证据'):
+                core.routed(b,q,t,t,t+1,(Path('/fixture'),{}))
     def test_sorted_query_uses_columns_present_in_both_read_tiers(self):
         for archived in (False, True):
             sql, *_ = rows.build_query(dict(instance='fixture',database='test',table='items'),0,1,archived=archived)

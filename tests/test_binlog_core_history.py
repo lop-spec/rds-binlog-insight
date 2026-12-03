@@ -14,14 +14,15 @@ class CoreHistoryTests(unittest.TestCase):
         self.rows._query_full = Mock(return_value=dict(rows=[{'event_id':'recent'}], has_more=False,
                             covered_intervals=[[100,120]], coverage_gaps=[]))
         self.delta = dict(instance_id='fixture', database_name='demo', table_name='items', event_epoch_us=99,
-                          change_id='separate-column', column='state', before_present=True, after_present=True,
+                          change_id='separate-column', source_file_id='a'*64, column='state', before_present=True, after_present=True,
                           before_value='"b"', after_value='"c"', redacted=False)
         self.rows.ch.rows.return_value = [self.delta]
 
     @patch.object(core,'cutoff',return_value=100)
     @patch.object(core,'scope',return_value=('scope', {}))
     @patch.object(core,'source_span',return_value=((70,105), ('id',)))
-    def test_crossing_reads_disjoint_tiers(self, span, scope, cutoff):
+    @patch.object(core,'published_source_files',return_value=['a'*64])
+    def test_crossing_reads_disjoint_tiers(self, files, span, scope, cutoff):
         r = self.rows.query(Q,80,120)
         self.assertEqual(self.rows._query_full.call_args.args[1:],(100,120))
         sql = self.rows.ch.rows.call_args
