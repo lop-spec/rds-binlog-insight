@@ -60,7 +60,7 @@ class TrustTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'重复'):RequestHandler._body_json(obj)
     def test_dictionary_conflicts_and_errors_are_not_arbitrary_original(self):
         b=rows.BinlogRows(Mock(),Mock());r=self.row();day=datetime.now(UTC).date().isoformat()
-        b.ch.rows.return_value=[dict(event_date=day,row_query_hash=7,row_query='one',variants=2)]
+        b.ch.rows.return_value=[dict(event_date=day,row_query_hash=7,original_text='one',variants=2)]
         self.assertIsNone(b._statements([r])[(day,7)])
         b.ch.rows.side_effect=RawBinlogError('fixture','FIXTURE')
         self.assertIn('_error',b._statements([r]))

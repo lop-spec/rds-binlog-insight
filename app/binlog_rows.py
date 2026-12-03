@@ -1071,7 +1071,7 @@ class BinlogRows:
         days = sorted({datetime.fromtimestamp(int(r["event_epoch_us"]) / 1e6, UTC).date().isoformat() for r in rows})
         try:
             found = self.ch.rows(
-                f"SELECT event_date, row_query_hash, any(row_query) AS row_query, uniqExact(row_query) AS variants FROM {STATEMENTS_TABLE} "
+                f"SELECT event_date, row_query_hash, any(row_query) AS original_text, uniqExact(row_query) AS variants FROM {STATEMENTS_TABLE} "
                 "WHERE event_date IN (SELECT arrayJoin(JSONExtract({days:String}, 'Array(Date)'))) "
                 "AND row_query_hash IN (SELECT arrayJoin(JSONExtract({h:String}, 'Array(UInt64)'))) GROUP BY event_date, row_query_hash",
                 params={"days": json.dumps(days), "h": json.dumps(hashes)},
@@ -1079,7 +1079,7 @@ class BinlogRows:
         except RawBinlogError:
             return {'_error': 'dictionary_read_failed'}
         return {(str(r['event_date']),int(r['row_query_hash'])):
-                r['row_query'] if int(r['variants'])==1 else None for r in found}
+                r['original_text'] if int(r['variants'])==1 else None for r in found}
 
     # -- detail ---------------------------------------------------------------
     def detail(self, locator: str) -> dict[str, Any] | None:
@@ -1087,7 +1087,7 @@ class BinlogRows:
         if decoded is None:
             return None
         instance, database, table, epoch, event_id = decoded
-        if epoch < core_history.cutoff():
+        if epoch < core_history.cutoff() or locator.startswith('chc:'):
             configured = core_history.scope(getattr(self.metadata, 'path', None), instance)
             if configured:
                 span, keys = core_history.source_span(self.metadata.path, configured, database, table)

@@ -205,7 +205,7 @@ class BackendTests(unittest.TestCase):
         row = {"event_id": "e", "event_epoch_us": START + 5, "instance_id": "rm-1", "database_name": "shop",
                "table_name": "customer_profile", "operation": "UPDATE", "before_json": "{}", "after_json": "{}",
                "row_query_hash": 9, "sql_kind": "PSEUDO"}
-        backend.ch.rows.side_effect = [[row, dict(row, event_id="f")], [{"event_date": datetime.fromtimestamp(START / 1e6, UTC).date().isoformat(), "variants":1, "row_query_hash": "9", "row_query": "UPDATE x"}]]
+        backend.ch.rows.side_effect = [[row, dict(row, event_id="f")], [{"event_date": datetime.fromtimestamp(START / 1e6, UTC).date().isoformat(), "variants":1, "row_query_hash": "9", "original_text": "UPDATE x"}]]
         result = backend.query(scoped(limit=1), START, END)
         self.assertEqual(result["tiers_used"], [br.TIER])
         self.assertTrue(result["has_more"])
