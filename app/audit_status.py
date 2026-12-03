@@ -17,6 +17,8 @@ RETENTION = {
 }
 
 def detail_health(meta, instances):
+    if not isinstance(meta,(str,Path)):
+        return {'ok':False,'instances':[{'state':'unknown','reason':'metadata path unavailable'}],'retention':RETENTION}
     meta = Path(meta)
     result = []
     for instance in instances:

@@ -641,8 +641,8 @@ class CoverageGapTests(unittest.TestCase):
                  {"id": "dup", "lo": 2 * self.S, "hi": 8 * self.S, "state": "discovered", "host": "new"},
                  {"id": "skip", "lo": 8 * self.S, "hi": 9 * self.S, "state": "skipped", "host": "new"}]
         result = br.coverage_runs(files, {"a"}, 0, 10 * self.S)
-        self.assertEqual(result["gaps"], [])
-        self.assertEqual(result["intervals"], [[0, 10 * self.S]])
+        self.assertEqual(result['gaps'], [{'start':2*self.S,'end':8*self.S,'reason':'collecting','files':1}])
+        self.assertEqual(result['intervals'], [[0,2*self.S],[8*self.S,10*self.S]])
 
     def test_collecting_and_pending_are_told_apart_and_the_head_is_no_data(self):
         files = [{"id": "a", "lo": 10 * self.S, "hi": 20 * self.S, "state": "downloading"},
