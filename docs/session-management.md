@@ -4,7 +4,7 @@
 
 ## 页面
 
-左侧「会话管理」。选实例和节点（默认主实例、全部节点），点刷新才读；首次打开自动读一次——页面比服务状态先打开时，等状态回来、实例列表填好后再读这一次。状态每几秒轮询一次，只在实例或节点有变化时才重写下拉列表，不会收起正在展开的选项。
+左侧「会话管理」。MySQL 实时页打开、切换实例或节点时立即读取；页面可见时，直连节点各自每 4 秒刷新，DAS 或读取失败的节点每 30 秒重试，不阻塞其他节点。切到历史、其他页面或隐藏标签后暂停实时刷新。实时刷新与每分钟的后台留存互不等待。默认传输活跃和异常会话，切到「全部会话」才读取空闲连接；统计始终覆盖全部会话。MongoDB 和 StarRocks 的读取方式不变。
 
 - **实例会话**：异常会话、运行中会话（含 Query / Execute / Prepare）、会话总数、运行中最长；下面每个节点一行，读取失败的节点写明原因（没权限 / DAS 限流 / 超时），不影响其他节点。
 - **会话统计**：按用户、按访问来源、按数据库，各给会话总数、活跃数（运行中或在未结束事务里）、异常数；点一行只看它，再点取消。
@@ -100,7 +100,7 @@ DAS 的 `GetMySQLAllSessionAsync` 是异步接口（先发起、再每 1.5 秒�
 
 | 接口 | 说明 |
 |---|---|
-| `GET /api/sessions?instance=&nodeId=&blockingSeconds=&trxSeconds=&idleTrxSeconds=&source=` | 实例（或一个节点）的会话视图；`source=das` 强制读 DAS（默认自动：开了直连的实例读库，失败回落 DAS），每个节点带 `source`（`mysql` / `das`）和直连失败时的 `fallback` 原因码；`nodeId` 留空读该实例全部已登记节点，最多 3 个并行。每个节点 `status: ok` 带 `overview` / `holders` / `stats` / `sessions` / `truncated` / `observed_at_us` / `cached`，失败的带 `code` / `message`；`partial` 表示有节点失败 |
+| `GET /api/sessions?instance=&nodeId=&blockingSeconds=&trxSeconds=&idleTrxSeconds=&source=&scope=` | 实例（或一个节点）的会话视图；`source=das` 强制读 DAS（默认自动：开了直连的实例读库，失败回落 DAS），MySQL 的 `scope=active` 只省略普通非活跃行，仍返回完整统计和所有异常、锁等待及已证实持锁行；默认 `all`。每个节点带 `source`（`mysql` / `das`）和直连失败时的 `fallback` 原因码；`nodeId` 留空读该实例全部已登记节点，最多 3 个并行。每个节点 `status: ok` 带 `overview` / `holders` / `stats` / `sessions` / `truncated` / `observed_at_us` / `cached`，失败的带 `code` / `message`；`partial` 表示有节点失败 |
 | `GET /api/sessions/history?instance=&nodeId=&startEpochUs=&endEpochUs=&limit=` | 留存的异常会话（默认最近 1 小时，窗口不超过 31 天，最多 500 条）、每个节点的快照覆盖、节点标签和留存状态 |
 | `GET /api/sessions/status` | 留存线程状态，和 `direct`（直连读取是否开、哪些实例、哪些节点刚回落到 DAS 及原因） |
 | `POST /api/sessions/kill-statements` | 生成 KILL 语句，`{instance, mode: connection|query, purpose: selected|mdl_blockers, nodes: [{node_id, snapshot_us, sessions: [...]}, …]}`（顶层直接给 `node_id` / `snapshot_us` / `sessions` 是单节点写法），所有节点合成一段：返回 `text`（全部 KILL，主节点在前）/ `checks`（恒为空）/ `statements` / `session_ids` / `skipped`（每条带 `node_id`）/ `nodes`（每个节点的 `role` / `hint`（节点 ID 不能写进 Hint 时为空，页面提示直连）/ `snapshot_us` / `session_ids` / `statements` / `skipped`） |

@@ -73,6 +73,17 @@ class AbnormalKindTests(unittest.TestCase):
         for state in ("executing", "Sending data", "Waiting for handler commit", "", "starting"):
             self.assertFalse(is_lock_wait(state), state)
 
+    def test_live_compact_scope_keeps_immediate_waits_and_full_node_statistics(self):
+        rows = (item(1, "Prepare", 0, state=MDL), item(2, "Sleep", 0, trx="10"), item(3), item(4, "Query", 0))
+        full = view(*rows)
+        compact = view(*rows, scope="active")
+        self.assertEqual(set(by_id(compact)), {1, 2, 4})
+        self.assertEqual(by_id(compact)[1]["kinds"], ["lock_wait"])
+        self.assertEqual(compact["session_scope"], "active")
+        self.assertFalse(compact["truncated"])
+        for field in ("overview", "stats", "holders", "observed_at_us"):
+            self.assertEqual(compact[field], full[field])
+
     def test_a_snapshot_without_transaction_fields_means_no_transaction_not_a_missing_feature(self):
         # DAS omits TrxId / TrxDuration for a session in no transaction; a whole node without them is simply a quiet node
         rows = by_id(view(item(1, "Query", 1), item(2, "Sleep", 5)))

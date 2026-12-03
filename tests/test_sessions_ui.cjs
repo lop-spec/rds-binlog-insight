@@ -8,21 +8,22 @@ const web = (name) => fs.readFileSync(path.join(__dirname, '../web', name), 'utf
 const sources = ['workspace.js', 'app.js', 'sessions.js'].map(web).join('\n');
 const html = web('index.html');
 
-function context({status = null, api = async () => ({})} = {}) {
-  const nodes = {}, lists = {}, calls = [], toasts = [], downloads = [];
+function context({status = null, api = async () => ({}), clock = null} = {}) {
+  const nodes = {}, lists = {}, calls = [], toasts = [], downloads = [], events = {};
   const node = (selector) => (nodes[selector] ??= {innerHTML: '', textContent: '', hidden: false, value: '', className: '', options: [],
     classList: {toggle() {}}, addEventListener() {}, dataset: {}});
   class Blob { constructor(parts, options) { this.parts = parts; this.type = options?.type; } }
   const c = vm.createContext({console, URLSearchParams, Date, Promise, Number, Object, Math, JSON, Infinity, String, Set, Map, Blob,
-    URL: {createObjectURL: (blob) => { downloads.push(blob); return 'blob:x'; }, revokeObjectURL() {}}, setTimeout: () => 0,
-    document: {addEventListener() {}, querySelector: node, querySelectorAll: (selector) => lists[selector] || [],
+    URL: {createObjectURL: (blob) => { downloads.push(blob); return 'blob:x'; }, revokeObjectURL() {}}, AbortController, performance: {now: () => clock?.now || 0},
+    setTimeout: (fn, delay) => clock?.set(fn, delay) ?? 0, clearTimeout: id => clock?.clear(id),
+    document: {hidden: false, addEventListener(name, fn) { events[name] = fn; }, querySelector: node, querySelectorAll: (selector) => lists[selector] || [],
       createElement: () => ({click() { downloads.push('clicked'); }, remove() {}}), body: {append() {}}}});
   vm.runInContext(sources, c);
   c.api = async (url, options) => { calls.push([url, options]); return api(url, options); };
   c.toast = (message, kind) => toasts.push([kind, message]);
   c.showDetailDrawer = () => { nodes.drawerShown = true; };
   if (status) vm.runInContext(`state.status = ${JSON.stringify(status)}`, c);
-  return {c, nodes, lists, calls, toasts, downloads, run: (code) => vm.runInContext(code, c)};
+  return {c, nodes, lists, calls, toasts, downloads, events, run: (code) => vm.runInContext(code, c)};
 }
 
 const SNAP = 1_790_000_000_000_000;
@@ -566,89 +567,111 @@ test('delegated clicks: tabs, stats rows, SQL expand and the mode switch work fr
   assert.equal(run('sessionsState.mode'), 'history');
 });
 
-test('opened before the first status answer: the lists fill and the first read happens when it arrives; later polls leave the dropdowns and the data alone', async () => {
-  const status = {primaryInstance: {instanceId: 'rm-prod'}, slowLogs: [
-    {instanceId: 'rm-test', nodeId: 'rn-t1', label: 'demo-test', role: 'primary', zone: 'cn-example-a'},
-    {instanceId: 'rm-prod', nodeId: 'rn-p', label: 'demo-main', role: 'primary', zone: 'cn-example-a'},
-    {instanceId: 'rm-prod', nodeId: 'rn-b', label: 'demo-main', role: 'secondary', zone: 'cn-example-b'}]};
-  const retention = {enabled: true, interval_seconds: 60, retention_days: 7, nodes: [], store: {}};
-  const {run, nodes, calls} = context({api: async (url) => (url.startsWith('/api/sessions?') ? payload() : retention)});
-  nodes['#sessions-instance'] = {innerHTML: '', value: '', options: []};
-  nodes['#sessions-node'] = {innerHTML: '', value: ''};
-  const reads = () => calls.filter(([url]) => url.startsWith('/api/sessions?'));
-  const settle = () => new Promise((resolve) => setImmediate(resolve));
+function timers() {
+  const pending = new Map();
+  let sequence = 0;
+  return {
+    now: 0,
+    set(fn, delay) { pending.set(++sequence, {at: this.now + delay, fn}); return sequence; },
+    clear(id) { pending.delete(id); },
+    async advance(ms) {
+      const finish = this.now + ms;
+      const settle = () => new Promise(resolve => setImmediate(resolve));
+      await settle();
+      while (true) {
+        const [id, entry] = [...pending.entries()].sort((a,b) => a[1].at - b[1].at)[0] || [];
+        if (!entry || entry.at > finish) break;
+        this.now = entry.at; pending.delete(id); entry.fn(); await settle();
+      }
+      this.now = finish;
+    },
+  };
+}
 
-  run('state.view = "sessions"');
-  run('initSessionsView()');                                                    // the page is open, the status has not been answered yet
-  await settle();
-  assert.equal(reads().length, 0);
-  assert.equal(nodes['#sessions-instance'].value, '');
+const watchStatus = {primaryInstance:{instanceId:'rm-x'}, slowLogs:[
+  {instanceId:'rm-x', nodeId:'rn-primary00000001', role:'primary'},
+  {instanceId:'rm-x', nodeId:'rn-secondary0000b', role:'secondary'},
+  {instanceId:'rm-test', nodeId:'rn-test', role:'primary'},
+]};
+const retention = {enabled:true, interval_seconds:60, retention_days:7, nodes:[], store:{}};
+const liveRead = url => url.startsWith('/api/sessions?');
+const params = url => new URL(url,'http://fixture').searchParams;
+const oneNode = (url, rows = [], n = {}) => {
+  const q = params(url);
+  const scope = q.get('scope');
+  return {instance_id:q.get('instance'), nodes:[node(q.get('nodeId'),'primary',rows,
+    {source:'mysql', ...(scope === 'active' ? {session_scope:scope} : {}), ...n})]};
+};
 
-  run(`state.status = ${JSON.stringify(status)}; onSessionsStatus()`);          // the first answer
-  await settle();
-  assert.equal(nodes['#sessions-instance'].value, 'rm-prod');
-  assert.match(nodes['#sessions-node'].innerHTML, /rn-p[^]*rn-b/);
-  assert.equal(reads().length, 1);
-  assert.equal(new URL(reads()[0][0], 'http://x').searchParams.get('instance'), 'rm-prod');
-
-  nodes['#sessions-instance'].value = 'rm-test';                                // the user picks another instance
-  run('sessionsChange({target: {id: "sessions-instance"}})');
-  assert.match(nodes['#sessions-node'].innerHTML, /rn-t1/);
-  assert.doesNotMatch(nodes['#sessions-node'].innerHTML, /rn-p/);
-
-  nodes['#sessions-instance'].innerHTML = 'untouched-instances';                // the poll comes every few seconds: nothing changed, nothing is rewritten
-  nodes['#sessions-node'].innerHTML = 'untouched-nodes';
-  run('onSessionsStatus()');
-  await settle();
-  assert.equal(nodes['#sessions-instance'].innerHTML, 'untouched-instances');
-  assert.equal(nodes['#sessions-node'].innerHTML, 'untouched-nodes');
-  assert.equal(nodes['#sessions-instance'].value, 'rm-test');
-  assert.equal(reads().length, 1);                                              // and it does not read again
-
-  nodes['#sessions-node'].value = 'rn-t1';                                      // a node is added: that list is rewritten and the picked node stays picked
-  status.slowLogs.push({instanceId: 'rm-test', nodeId: 'rn-t2', label: 'demo-test', role: 'secondary', zone: 'cn-example-b'});
-  run(`state.status = ${JSON.stringify(status)}; onSessionsStatus()`);
-  assert.match(nodes['#sessions-node'].innerHTML, /rn-t1[^]*rn-t2/);
-  assert.equal(nodes['#sessions-node'].value, 'rn-t1');
-  assert.equal(nodes['#sessions-instance'].innerHTML, 'untouched-instances');
-  assert.equal(reads().length, 1);
-
-  status.slowLogs = status.slowLogs.filter((item) => item.instanceId !== 'rm-test');   // the picked instance disappears: back to the primary instance
-  run(`state.status = ${JSON.stringify(status)}; onSessionsStatus()`);
-  assert.equal(nodes['#sessions-instance'].value, 'rm-prod');
-  assert.equal(nodes['#sessions-node'].value, '');
+test('a real nav click starts the live watch on status arrival; quiet then blocked appears in the next four-second tick', async () => {
+  const clock = timers();
+  let waiting = false, resolveSlow;
+  const {run, nodes, calls} = context({clock, api: (url) => {
+    if (!liveRead(url)) return retention;
+    if (params(url).get('nodeId') === 'rn-secondary0000b') return new Promise(resolve => { resolveSlow = () => resolve(oneNode(url, [], {source:'das'})); });
+    return oneNode(url, waiting ? [row(85,{active:true, waiting:true, kinds:['lock_wait'], seconds:0})] : [],
+      {observed_at_us: SNAP + clock.now * 1000, holders:{waiters:Number(waiting), oldest_wait_s:0, confirmed:0, status:'ok'}});
+  }});
+  run('window = {scrollTo() {}}; switchView("sessions")');
+  await clock.advance(0);
+  assert.equal(calls.filter(([u]) => liveRead(u)).length, 0);
+  run(`state.status = ${JSON.stringify(watchStatus)}; onSessionsStatus()`);
+  await clock.advance(0);
+  assert.match(nodes['#sessions-summary'].innerHTML, /读取中/);
+  assert.equal(calls.filter(([u]) => liveRead(u)).length, 2);
+  assert.equal(params(calls.find(([u]) => liveRead(u))[0]).get('scope'),'active');
+  waiting = true;
+  await clock.advance(3999);
+  assert.doesNotMatch(nodes['#sessions-holders'].innerHTML, /个等待/);
+  await clock.advance(1);
+  assert.match(nodes['#sessions-holders'].innerHTML, /1 个等待，最长 0 秒/);
+  assert.match(nodes['#sessions-list'].innerHTML, /选择会话 85/);
+  assert.equal(calls.filter(([u]) => liveRead(u)).length, 3, 'a pending slow node was never requested twice');
+  waiting = false;
+  await clock.advance(4000);
+  assert.equal(nodes['#sessions-holders'].innerHTML,'');
+  resolveSlow(); await clock.advance(0);
+  assert.match(nodes['#sessions-meta'].textContent, /从 DAS 读取/);
+  assert.equal(calls.filter(([u]) => liveRead(u) && params(u).get('nodeId') === 'rn-secondary0000b').length, 1);
 });
 
-test('status answered while another page is open: the lists are ready and the first visit reads once; the history mode never auto-reads', async () => {
-  const status = {primaryInstance: {instanceId: 'rm-prod'}, slowLogs: [{instanceId: 'rm-prod', nodeId: 'rn-p', label: 'demo-main', role: 'primary', zone: 'cn-example-a'}]};
-  const retention = {enabled: true, interval_seconds: 60, retention_days: 7, nodes: [], store: {}};
-  const make = () => {
-    const made = context({api: async (url) => (url.startsWith('/api/sessions?') ? payload() : retention)});
-    made.nodes['#sessions-instance'] = {innerHTML: '', value: '', options: []};
-    made.nodes['#sessions-node'] = {innerHTML: '', value: ''};
-    made.reads = () => made.calls.filter(([url]) => url.startsWith('/api/sessions?'));
-    return made;
-  };
-  const settle = () => new Promise((resolve) => setImmediate(resolve));
-
-  const away = make();
-  away.run('state.view = "audit"');
-  away.run(`state.status = ${JSON.stringify(status)}; onSessionsStatus()`);
-  await settle();
-  assert.equal(away.nodes['#sessions-instance'].value, 'rm-prod');
-  assert.equal(away.reads().length, 0);                                         // nobody is looking at the page
-  away.run('state.view = "sessions"; initSessionsView()');
-  await settle();
-  assert.equal(away.reads().length, 1);
-  away.run('state.view = "audit"; state.view = "sessions"; initSessionsView(); onSessionsStatus()');
-  await settle();
-  assert.equal(away.reads().length, 1);                                         // coming back to the page does not read again
-
-  const history = make();
-  history.run('state.view = "sessions"; initSessionsView(); sessionsState.mode = "history"');
-  history.run(`state.status = ${JSON.stringify(status)}; onSessionsStatus()`);
-  await settle();
-  assert.equal(history.reads().length, 0);
+test('scope changes, all-rows mode, history and visibility use the same watch and discard old responses', async () => {
+  const clock = timers();
+  let finish;
+  const {run, nodes, calls, events, c} = context({clock, status:watchStatus, api: (url) => {
+    if (!liveRead(url)) return retention;
+    if (params(url).get('nodeId') === 'rn-secondary0000b') return new Promise(resolve => { finish = () => resolve(oneNode(url,[row(86,{active:true,kinds:['lock_wait']})])); });
+    return oneNode(url, params(url).has('scope') ? [] : [quiet]);
+  }});
+  const reads = () => calls.filter(([u]) => liveRead(u));
+  run('window = {scrollTo() {}}; switchView("sessions")');
+  await clock.advance(0);
+  const oldSignal = reads()[1][1].signal;
+  nodes['#sessions-instance'].value = 'rm-test';
+  run('sessionsChange({target:{id:"sessions-instance"}})');
+  await clock.advance(0);
+  assert.equal(oldSignal.aborted,true);
+  finish(); await clock.advance(0);
+  assert.equal(run('sessionsState.data.instance_id'),'rm-test');
+  assert.deepEqual(JSON.parse(run('JSON.stringify(sessionsState.data.nodes.map(n=>n.node_id))')),['rn-test']);
+  run('sessionsClick({target:{closest:q=>q === "[data-session-tab]" ? {dataset:{sessionTab:"all"}} : null}})');
+  await clock.advance(0);
+  assert.equal(params(reads().at(-1)[0]).has('scope'),false);
+  assert.match(nodes['#sessions-list'].innerHTML,/选择会话 7/);
+  c.document.hidden = true; events.visibilitychange();
+  const before = reads().length;
+  await clock.advance(8000);
+  assert.equal(reads().length,before);
+  c.document.hidden = false; events.visibilitychange();
+  await clock.advance(0);
+  assert.equal(reads().length,before+1);
+  run('setSessionsMode("history"); onSessionsStatus()');
+  await clock.advance(8000);
+  assert.equal(reads().length,before+1);
+  run('setSessionsMode("live")'); await clock.advance(0);
+  assert.equal(reads().length,before+2);
+  run('switchView("audit")'); await clock.advance(8000);
+  assert.equal(reads().length,before+2);
 });
 
 test('switching scope clears old snapshots and rejects a slow answer for the old instance', async () => {

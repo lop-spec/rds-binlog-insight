@@ -128,7 +128,8 @@ def _stats(sessions: list[dict[str, Any]], field: str) -> list[dict[str, Any]]:
     return [{"key": key, "total": total, "active": active, "abnormal": abnormal} for key, (total, active, abnormal) in ranked]
 
 
-def build_session_view(data: dict[str, Any], now_us: int, thresholds: dict[str, int] | None = None) -> dict[str, Any]:
+def build_session_view(data: dict[str, Any], now_us: int, thresholds: dict[str, int] | None = None, *,
+                       scope: str = "all") -> dict[str, Any]:
     """The session management payload of one finished snapshot (``Data`` of ``GetMySQLAllSessionAsync``)."""
     thresholds = thresholds or DEFAULT_THRESHOLDS
     snapshot = data.get("SessionData") or {}
@@ -141,8 +142,11 @@ def build_session_view(data: dict[str, Any], now_us: int, thresholds: dict[str, 
     # Abnormal sessions and lock-holder candidates are always listed; the rest is capped per node (the statistics cover all).
     flagged = [row for row in sessions if row["kinds"] or row["holder"]]
     actives = sorted((row for row in sessions if row["active"] and not row["kinds"] and not row["holder"]), key=lambda row: (-row["seconds"], row["session_id"] or 0))
-    others = sorted((row for row in sessions if not row["active"] and not row["kinds"] and not row["holder"]), key=lambda row: (-row["seconds"], row["session_id"] or 0))
-    chosen = flagged + actives[:LIST_ACTIVE_LIMIT] + others[:LIST_OTHER_LIMIT]
+    chosen = flagged + actives[:LIST_ACTIVE_LIMIT]
+    if scope == "all":
+        others = sorted((row for row in sessions if not row["active"] and not row["kinds"] and not row["holder"]),
+                        key=lambda row: (-row["seconds"], row["session_id"] or 0))
+        chosen += others[:LIST_OTHER_LIMIT]
     chosen.sort(key=lambda row: (not row["kinds"], not row["holder"], -row["seconds"], row["session_id"] or 0))
     observed_ms = snapshot.get("TimeStamp") or data.get("Timestamp")
     try:
@@ -163,7 +167,8 @@ def build_session_view(data: dict[str, Any], now_us: int, thresholds: dict[str, 
                   "more": {name: max(len({row[field] for row in sessions}) - STATS_LIMIT, 0)
                            for name, field in (("user", "user"), ("client", "client"), ("database", "database"))}},
         'holder_scope': 'metadata_locks', 'identity': data.get('Direct') or {},
-        "sessions": chosen, "truncated": len(chosen) < len(sessions),
+        "sessions": chosen, "truncated": len(chosen) < (len(sessions) if scope == "all" else len(flagged) + len(actives)),
+        **({"session_scope": "active"} if scope == "active" else {}),
     }
 
 

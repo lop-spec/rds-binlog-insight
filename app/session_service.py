@@ -66,13 +66,16 @@ class SessionService:
         return sorted(known, key=lambda node: (ROLE_ORDER.get(self._role(instance, node)["role"], 2), node))
 
     # -- the page -------------------------------------------------------------
-    def overview(self, instance: str, node_id: str, thresholds: dict[str, int], source: str = "auto") -> dict[str, Any]:
+    def overview(self, instance: str, node_id: str, thresholds: dict[str, int], source: str = "auto", *,
+                 scope: str = "all") -> dict[str, Any]:
         """Every wanted node's session view, read in parallel (``source="das"`` forces the DAS read, which still lets only two
         reads run at once; the default reads the database directly where that is switched on)."""
         nodes = self._resolve(instance, node_id)
         engine = "mongo" if is_mongo(instance) else "mysql"
-        builder = build_mongo_session_view if engine == "mongo" else build_session_view
-        build = lambda data, now_us: builder(data, now_us, thresholds)  # noqa: E731
+        def build(data: dict[str, Any], now_us: int) -> dict[str, Any]:
+            if engine == "mongo":
+                return build_mongo_session_view(data, now_us, thresholds)
+            return build_session_view(data, now_us, thresholds, scope=scope)
 
         def one(node: str) -> dict[str, Any]:
             label = {"node_id": node, **self._role(instance, node)}

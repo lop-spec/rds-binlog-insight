@@ -8,12 +8,14 @@ const MONGO_KIND_LABEL = { long_running: "操作运行过久" };
 const SESSION_KIND_HINT = {
   mdl_blocker: "锁明细证实：此连接持有冲突的表结构锁，正在阻塞其他连接",
   long_running: "语句执行超过阈值（默认 30 秒）",
-  lock_wait: "状态是在等元数据锁 / 全局读锁等，且超过阈值",
+  lock_wait: "当前状态或锁明细证实正在等锁，不受时长阈值限制",
   long_trx: "事务持续超过阈值（默认 30 秒）",
   idle_trx: "事务开启后超过阈值（默认 10 秒）没再执行语句，可能漏了 COMMIT",
 };
 const SESSION_TABS = [["abnormal", "异常会话"], ["active", "活跃会话"], ["all", "全部会话"]];
 const SESSION_PAGE_SIZE = 100;
+const SESSION_REFRESH_MS = 4_000;
+const SESSION_DAS_REFRESH_MS = 30_000;
 const SESSION_ERROR_TEXT = {
   DAS_PERMISSION_DENIED: "没有读取 DAS 会话的权限",
   DAS_THROTTLED: "DAS 限流，稍后再刷新",
@@ -25,6 +27,7 @@ const SESSION_ERROR_TEXT = {
 const sessionsState = {
   initialized: false,
   autoLoaded: false,
+  watch: null,
   instanceHtml: "",
   nodeHtml: "",
   mode: "live",
@@ -172,15 +175,16 @@ function sessionSummaryHtml(data) {
   ]);
   const rows = (data?.nodes || []).map((node) => {
     if (node.status !== "ok") {
-      const reason = SESSION_ERROR_TEXT[node.code] || node.message || node.code || "读取失败";
-      return [sessionNodeChip(node), '<span class="muted">—</span>', "—", "—", "—", "—", `<span class="chip warn" title="${escapeHtml(node.message || "")}">${escapeHtml(reason)}</span>`];
+      const pending = node.status === "pending";
+      const reason = pending ? "读取中…" : SESSION_ERROR_TEXT[node.code] || node.message || node.code || "读取失败";
+      return [sessionNodeChip(node), '<span class="muted">—</span>', "—", "—", "—", "—", `<span class="chip${pending ? "" : " warn"}" title="${escapeHtml(node.message || "")}">${escapeHtml(reason)}</span>`];
     }
     const overview = node.overview || {};
     const holders = node.holders || {};
     const waiting = holders.waiters ? ` <span class="chip warn" title="有会话在等锁，最久已等 ${escapeHtml(sessionSeconds(holders.oldest_wait_s))}">${humanCount(holders.waiters)} 个在等锁</span>` : "";
     return [sessionNodeChip(node), humanCount(overview.total), humanCount(overview.running), humanCount(overview.active),
       `<strong>${humanCount(overview.abnormal)}</strong>${waiting}`, sessionSeconds(overview.max_active_seconds),
-      `${escapeHtml(sessionTimeText(node.observed_at_us))}${node.cached ? ' <span class="muted">（10 秒内缓存）</span>' : ""}`];
+      `${escapeHtml(sessionTimeText(node.observed_at_us))}${node.cached ? ' <span class="muted">（缓存）</span>' : ""}`];
   });
   return `${tiles}${analyticsTable(mongo ? ["成员", "连接与操作", "运行中", "活跃", "异常", "运行中最长", "快照时间 / 状态"]
     : ["节点", "会话总数", "运行中", "活跃", "异常", "运行中最长", "快照时间 / 状态"], rows, "没有节点")}`;
@@ -292,9 +296,12 @@ function sessionRowHtml(row) {
   </tr>`;
 }
 
-function sessionListHtml() {
+function sessionListParts() {
   const all = sessionRows(sessionsState.data);
   const counts = Object.fromEntries(SESSION_TABS.map(([tab]) => [tab, all.filter((row) => sessionInTab(row, tab)).length]));
+  const compact = (sessionsState.data?.nodes || []).filter(node => node.session_scope === "active");
+  counts.all += (sessionsState.data?.nodes || []).filter(node => node.status === "ok").reduce((n, node) =>
+    n + Math.max(0, Number(node.overview?.listed_total || 0) - node.sessions.length), 0);
   const tabNames = sessionsMongoView() ? { abnormal: "异常操作", active: "运行中操作", all: "全部" } : {};
   const tabs = SESSION_TABS.map(([tab, label]) => `<button type="button" data-session-tab="${tab}" class="${sessionsState.tab === tab ? "is-active" : ""}">${tabNames[tab] || label} ${humanCount(counts[tab])}</button>`).join("");
   const { visible, pages, rows: pageRows } = sessionPage();
@@ -317,16 +324,16 @@ function sessionListHtml() {
       <div class="session-inline"><label for="sessions-sort">排序</label><select id="sessions-sort"><option value="seconds"${sessionsState.sort === "seconds" ? " selected" : ""}>执行时间</option>${mongo ? "" : `<option value="trx"${sessionsState.sort === "trx" ? " selected" : ""}>事务时长</option>`}<option value="id"${sessionsState.sort === "id" ? " selected" : ""}>${labels.id}</option></select></div>
       <button type="button" class="button secondary compact" data-session-export title="导出当前活跃${mongo ? "操作" : "会话"}（CSV）">导出活跃${mongo ? "操作" : "会话"}</button>
       <button type="button" class="button primary compact" data-session-kill${selected ? "" : " disabled"} title="只生成语句，不在本页执行">${mongo ? "生成 killOp 语句" : "生成 KILL 语句"}${selected ? `（${humanCount(selected)}）` : ""}</button>
-    </div></div>
-    <div class="session-filters"><label class="field"><span>关键词</span><input id="sessions-q" type="search" value="${escapeHtml(filters.q)}" placeholder="${mongo ? "驱动 / 来源 / 集合 / 命令 / 计划 / opid / 连接" : "用户 / 来源 / 库 / SQL / 状态 / 会话号"}" autocomplete="off"></label>
-      <label class="field"><span>执行时间 ≥（秒）</span><input id="sessions-min" type="number" min="0" step="1" value="${filters.minSeconds || ""}" placeholder="0"></label>
-      <div class="session-filter-chips">${chips}</div></div>`;
+    </div></div>`;
+  const fields = `<label class="field"><span>关键词</span><input id="sessions-q" type="search" value="${escapeHtml(filters.q)}" placeholder="${mongo ? "驱动 / 来源 / 集合 / 命令 / 计划 / opid / 连接" : "用户 / 来源 / 库 / SQL / 状态 / 会话号"}" autocomplete="off"></label>
+      <label class="field"><span>执行时间 ≥（秒）</span><input id="sessions-min" type="number" min="0" step="1" value="${filters.minSeconds || ""}" placeholder="0"></label>`;
   const body = pageRows.length ? `<div class="table-wrap"><table class="data-table analytics-table session-table"><thead><tr><th class="session-check">${pickAll}</th><th>节点</th><th>${labels.id}</th><th>${labels.user}</th><th>${labels.client}</th><th>${labels.database}</th><th>${labels.command}</th><th>执行时间</th>${mongo ? "" : "<th>事务时长</th>"}<th>异常原因</th><th>${labels.sql}</th></tr></thead>
       <tbody>${pageRows.map(sessionRowHtml).join("")}</tbody></table></div>` : `<p class="analytics-empty">${sessionsState.tab === "abnormal" ? `当前快照里没有异常${mongo ? "操作" : "会话"}` : `没有符合条件的${mongo ? "操作" : "会话"}`}。</p>`;
   const pager = pages > 1 ? `<div class="session-pager"><button type="button" class="button secondary compact" data-session-page="-1"${sessionsState.page === 0 ? " disabled" : ""}>上一页</button>
       <span>第 ${sessionsState.page + 1} / ${pages} 页 · 共 ${humanCount(visible.length)} 条</span><button type="button" class="button secondary compact" data-session-page="1"${sessionsState.page >= pages - 1 ? " disabled" : ""}>下一页</button></div>` : "";
-  const note = truncated ? '<p class="analytics-note">某些节点的会话太多，列表只保留异常会话、疑似持锁会话和各自最长的一部分；上面的统计覆盖全部会话。</p>' : "";
-  return `${header}${body}${pager}${note}`;
+  const note = truncated ? '<p class="analytics-note">某些节点的会话太多，列表只保留异常会话、持锁会话和各自最长的一部分；上面的统计覆盖全部会话。</p>' : "";
+  const loading = sessionsState.tab === "all" && compact.length ? '<p class="analytics-note">正在读全部会话，先显示已读到的会话。</p>' : "";
+  return {header, fields, chips, results: `${loading}${body}${pager}${note}`};
 }
 
 /* ---------------------------- 实时页 ---------------------------- */
@@ -393,9 +400,105 @@ function syncSessionControls() {
   for (const field of $$("[data-session-mysql-only]")) field.hidden = sessionIsMongo(picked);
 }
 
-// The page may be opened before the first status answer arrives: the lists fill in and the first read happens when it does.
+function sessionsLiveVisible() {
+  return state.view === "sessions" && sessionsState.mode === "live" && !document.hidden;
+}
+
+function stopSessionWatch() {
+  const watch = sessionsState.watch;
+  if (!watch) return;
+  sessionsState.watch = null;
+  clearTimeout(watch.paint);
+  for (const slot of watch.nodes) {
+    clearTimeout(slot.timer);
+    slot.controller?.abort();
+  }
+}
+
+function sessionWatchCurrent(watch) {
+  return sessionsState.watch === watch && sessionsLiveVisible() && Boolean($("#sessions-instance")?.value) &&
+    watch.query === sessionsQueryString();
+}
+
+function queueSessionWatchRender(watch) {
+  if (watch.paint != null) return;
+  watch.paint = setTimeout(() => {
+    watch.paint = null;
+    if (!sessionWatchCurrent(watch)) return;
+    const nodes = watch.nodes.map(slot => slot.result || {...slot.label, status: "pending"});
+    const previous = sessionsState.data;
+    const data = {instance_id: watch.instance, engine: "mysql", nodes, partial: nodes.some(n => n.status === "error")};
+    // A refresh must not retarget a checked row to a replacement connection with the same id.
+    if (sessionsState.selected.size) {
+      const oldRows = new Map(sessionRows(previous).filter(r => sessionsState.selected.has(sessionKey(r))).map(r => [sessionKey(r), r]));
+      const uuids = snapshot => new Map((snapshot?.nodes || []).map(n => [n.node_id, n.identity?.server_uuid]));
+      const oldUuids = uuids(previous), newUuids = uuids(data);
+      sessionsState.selected = new Set(sessionRows(data).filter(row => {
+        const old = oldRows.get(sessionKey(row));
+        if (!old || row.protected) return false;
+        if (old.observed_at_us === row.observed_at_us && oldUuids.get(row.node_id) === newUuids.get(row.node_id)) return true;
+        return Boolean(row.client_endpoint && newUuids.get(row.node_id) &&
+          newUuids.get(row.node_id) === oldUuids.get(row.node_id) &&
+          ["user", "client_endpoint", "thread_id", "trx_started", "holder"].every(key => old[key] === row[key]));
+      }).map(sessionKey));
+    }
+    sessionsState.data = data;
+    renderSessionsLive();
+  }, 0);
+}
+
+function readSessionWatchNode(watch, slot) {
+  if (!sessionWatchCurrent(watch)) return Promise.resolve();
+  if (slot.pending) return slot.pending;
+  clearTimeout(slot.timer);
+  const query = new URLSearchParams(watch.query);
+  query.set("nodeId", slot.label.node_id);
+  const compact = sessionsState.tab !== "all";
+  if (compact) query.set("scope", "active");
+  const started = performance.now();
+  const controller = slot.controller = new AbortController();
+  slot.pending = (async () => {
+    try {
+      const data = await api(`/api/sessions?${query}`, {signal: controller.signal});
+      const result = data.nodes?.find(n => n.node_id === slot.label.node_id);
+      if (data.instance_id !== watch.instance || !result) throw new Error("没有读到所选节点");
+      if (sessionWatchCurrent(watch)) slot.result = result;
+    } catch (error) {
+      if (sessionWatchCurrent(watch)) slot.result = {...slot.label, status: "error", message: error.message};
+    }
+    if (sessionWatchCurrent(watch)) queueSessionWatchRender(watch);
+  })().finally(() => {
+    slot.pending = slot.controller = null;
+    if (!sessionWatchCurrent(watch)) return;
+    const interval = slot.result?.source === "mysql" ? SESSION_REFRESH_MS : SESSION_DAS_REFRESH_MS;
+    // Healthy nodes have their own timers and do not wait for fallback reads.
+    const expand = compact && sessionsState.tab === "all" && slot.result?.session_scope === "active";
+    slot.timer = setTimeout(() => readSessionWatchNode(watch, slot), expand ? 0 : Math.max(0, interval - (performance.now() - started)));
+  });
+  return slot.pending;
+}
+
+function syncSessionWatch() {
+  const instance = $("#sessions-instance")?.value || "";
+  const nodeId = $("#sessions-node")?.value || "";
+  const selectedNodes = sessionsLiveVisible() && instance && !sessionIsMongo(instance)
+    ? sessionNodesOf(instance).filter(n => !nodeId || n.nodeId === nodeId) : [];
+  if (!selectedNodes.length) { stopSessionWatch(); return null; }
+  const query = sessionsQueryString();
+  const key = JSON.stringify([query, selectedNodes.map(n => n.nodeId)]);
+  if (sessionsState.watch?.key === key) return sessionsState.watch;
+  stopSessionWatch();
+  const watch = sessionsState.watch = {key, query, instance, nodes: selectedNodes.map(n => ({
+    label: {node_id: n.nodeId, role: n.role, zone: n.zone},
+  }))};
+  queueSessionWatchRender(watch);
+  for (const slot of watch.nodes) readSessionWatchNode(watch, slot);
+  return watch;
+}
+
+// Other engines keep the original one-time load.
 function maybeAutoLoadSessions() {
-  if (sessionsState.autoLoaded || sessionsState.mode !== "live" || !($("#sessions-instance")?.value)) return;
+  if (syncSessionWatch() || !sessionsLiveVisible() || sessionsState.autoLoaded || !($("#sessions-instance")?.value)) return;
   sessionsState.autoLoaded = true;
   withBusy($("#sessions-refresh"), runSessions, "读取中…").catch((error) => toast(error.message, "error", 6000));
 }
@@ -404,7 +507,7 @@ function maybeAutoLoadSessions() {
 function onSessionsStatus() {
   try {
     syncSessionControls();
-    if (state.view === "sessions" && sessionsState.initialized) maybeAutoLoadSessions();
+    if (sessionsState.initialized) maybeAutoLoadSessions();
   } catch (error) {
     console.error("sessions: status sync failed", error);
   }
@@ -438,6 +541,7 @@ function sessionSourceText(data) {
   const parts = [];
   if (direct) parts.push(`${humanCount(direct)} 个节点直连读取`);
   if (fallback) parts.push(`${humanCount(fallback)} 个节点直连失败，已回落 DAS`);
+  else if (sessionsState.watch && ok.length > direct) parts.push(`${humanCount(ok.length - direct)} 个节点从 DAS 读取`);
   if (stale.length) parts.push(`${humanCount(stale.length)} 个节点没有直连通道，沿用 ${humanCount(Math.max(...stale.map((node) => Number(node.stale_seconds) || 0)))} 秒前的快照`);
   return parts.length ? ` · ${parts.join("，")}` : "";
 }
@@ -449,17 +553,36 @@ function renderSessionsLive() {
   if (!data) return;
   const current = data.nodes.filter((node) => node.status === "ok" && node.stale_seconds == null);
   const when = Math.min(...(current.length ? current : data.nodes.filter((node) => node.status === "ok")).map((node) => Number(node.observed_at_us) || Infinity));
-  $("#sessions-meta").textContent = Number.isFinite(when) ? `快照时间 ${formatTime(when)}${sessionSourceText(data)}${data.partial ? " · 有节点读取失败" : ""}` : "没有读到任何节点";
+  const pending = data.nodes.some(node => node.status === "pending");
+  const snapshot = Number.isFinite(when) ? `快照时间 ${formatTime(when)}${sessionSourceText(data)}${data.partial ? " · 有节点读取失败" : ""}`
+    : pending ? "正在读取节点…" : "没有读到任何节点";
+  $("#sessions-meta").textContent = sessionsState.watch ? `实时 · 直连每 ${SESSION_REFRESH_MS / 1000} 秒 · ${snapshot}` : snapshot;
   $("#sessions-summary").innerHTML = sessionSummaryHtml(data);
   $("#sessions-holders").innerHTML = sessionHolderHtml(data);
   $("#sessions-stats").innerHTML = sessionStatsHtml(data);
   renderSessionsList();
 }
 
+function sessionListHtml({header, fields, chips, results} = sessionListParts()) {
+  return `<div data-session-list-header>${header}</div><div class="session-filters">${fields}<div class="session-filter-chips" data-session-list-chips>${chips}</div></div><div data-session-list-results>${results}</div>`;
+}
+
 function renderSessionsList() {
   if (sessionsState.mode !== "live") return;
   const list = $("#sessions-list");
-  list.innerHTML = sessionListHtml();
+  const parts = sessionListParts();
+  const section = (name) => list.querySelector?.(`[data-session-list-${name}]`);
+  const mongo = sessionsMongoView();
+  if (!section("results") || list.sessionListMongo !== mongo) {
+    list.innerHTML = sessionListHtml(parts);
+    list.sessionListMongo = mongo;
+  } else {
+    const {header, chips, results} = parts;
+    for (const [name, html] of Object.entries({header, chips, results})) {
+      const target = section(name);
+      if (target.sessionHtml !== html) { target.innerHTML = html; target.sessionHtml = html; }
+    }
+  }
   const pickAll = list.querySelector?.("[data-session-pick-all]");      // the half-picked state is a property, not an attribute
   if (pickAll) pickAll.indeterminate = pickAll.hasAttribute("data-indeterminate");
 }
@@ -468,7 +591,8 @@ async function loadSessions() {
   const query = sessionsQueryString();
   const generation = sessionsState.requestGeneration = (sessionsState.requestGeneration || 0) + 1;
   const data = await api(`/api/sessions?${query}`);
-  if (generation !== sessionsState.requestGeneration || query !== sessionsQueryString()) return;
+  if (generation !== sessionsState.requestGeneration || sessionsState.mode !== "live" ||
+      !$("#sessions-instance")?.value || query !== sessionsQueryString()) return;
   sessionsState.data = data;
   // picks are trimmed to the rows on screen when the list is drawn (sessionListHtml)
   sessionsState.page = 0;
@@ -589,11 +713,16 @@ function setSessionsMode(mode) {
   for (const field of $$("[data-session-history-only]")) field.hidden = mode !== "history";
   if (mode === "history" && !$("#sessions-start")?.value) applySessionWindow(1);
   if (mode === "live") renderSessionsLive(); else renderSessionsHistory();
+  maybeAutoLoadSessions();
 }
 
 async function runSessions() {
   if (typeof isStarRocksInstance === 'function' && isStarRocksInstance($('#sessions-instance').value)) return runStarRocksSessions();
-  if (sessionsState.mode === "history") await loadSessionHistory(); else await loadSessions();
+  if (sessionsState.mode === "history") return loadSessionHistory();
+  const watch = syncSessionWatch();
+  if (!watch) return loadSessions();
+  await Promise.all(watch.nodes.map(slot => readSessionWatchNode(watch, slot)));
+  if (sessionWatchCurrent(watch)) refreshSessionsRetention();
 }
 
 /* ---------------------------- KILL 语句与导出 ---------------------------- */
@@ -741,7 +870,16 @@ function sessionsClick(event) {
   const mode = find("[data-session-mode]");
   if (mode) { setSessionsMode(mode.dataset.sessionMode); return; }
   const tab = find("[data-session-tab]");
-  if (tab) { sessionsState.tab = tab.dataset.sessionTab; sessionsState.page = 0; renderSessionsList(); return; }
+  if (tab) {
+    sessionsState.tab = tab.dataset.sessionTab;
+    sessionsState.page = 0;
+    renderSessionsList();
+    const watch = sessionsState.watch;
+    if (sessionsState.tab === "all" && watch) {
+      for (const slot of watch.nodes) if (slot.result?.session_scope === "active") readSessionWatchNode(watch, slot);
+    }
+    return;
+  }
   const filter = find("[data-session-filter]");
   if (filter) { sessionsFilterBy(filter.dataset.sessionFilter, filter.dataset.sessionValue); return; }
   const clear = find("[data-session-clear]");
@@ -801,12 +939,15 @@ function sessionsChange(event) {
   if (target.id === 'sessions-instance' || target.id === 'sessions-node') {
     if (target.id === 'sessions-instance') syncSessionControls();
     sessionsState.requestGeneration = (sessionsState.requestGeneration || 0) + 1;
+    stopSessionWatch();
     sessionsState.data = null; sessionsState.history = null; sessionsState.kill = null;
     sessionsState.selected.clear(); sessionsState.page = 0;
     for (const selector of ['#sessions-summary','#sessions-holders','#sessions-stats','#sessions-list','#sessions-history']) $(selector).innerHTML = '';
-    $('#sessions-meta').textContent = '选择已改变，请点击读取；旧快照与勾选已清除';
+    $('#sessions-meta').textContent = '选择已改变，旧快照与勾选已清除';
+    if (sessionsLiveVisible() && !syncSessionWatch()) $('#sessions-meta').textContent += '，请点击刷新';
     return;
   }
+  if (["sessions-blocking", "sessions-trx", "sessions-idle"].includes(target.id)) syncSessionWatch();
   if (target.id === "sessions-window" && target.value !== "custom") applySessionWindow(Number(target.value));
 }
 
@@ -825,11 +966,11 @@ function initSessionsView() {
   $("#detail-drawer")?.addEventListener("click", sessionsDrawerClick);
   view?.addEventListener("change", sessionsChange);
   view?.addEventListener("input", sessionsInput);
+  document.addEventListener("visibilitychange", maybeAutoLoadSessions);
   $("#sessions-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     try { await withBusy($("#sessions-refresh"), runSessions, "读取中…"); } catch (error) { toast(error.message, "error", 6000); }
   });
   setSessionsMode("live");
   refreshSessionsRetention();
-  maybeAutoLoadSessions();
 }

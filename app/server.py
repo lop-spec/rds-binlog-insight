@@ -1446,7 +1446,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                 source = _query_value(query, "source").strip().lower() or "auto"
                 if source not in ("auto", "das"):
                     raise SessionRequestError("SESSIONS_BAD_SOURCE", "source 只能是 auto 或 das")
-                self._json({"ok": True, "data": self.app.sessions.overview(_query_value(query, "instance").strip(), node_id, thresholds, source)})
+                scope = _query_value(query, "scope").strip() or "all"
+                if scope not in ("all", "active"):
+                    raise SessionRequestError("SESSIONS_BAD_SCOPE", "scope 只能是 all 或 active")
+                self._json({"ok": True, "data": self.app.sessions.overview(
+                    _query_value(query, "instance").strip(), node_id, thresholds, source, scope=scope)})
             elif parsed.path == "/api/sessions/history":
                 node_id = _query_value(query, "nodeId").strip()
                 if node_id and not NODE_ID_RE.fullmatch(node_id):

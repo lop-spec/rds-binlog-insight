@@ -154,6 +154,7 @@ function switchView(name) {
     setAnalyticsRange("24h");
   }
   if (name === "sessions" && typeof initSessionsView === "function") initSessionsView();
+  if (name !== "sessions" && typeof stopSessionWatch === "function") stopSessionWatch();
   if (name === "schema" && !state.schemaInitialized) {
     state.schemaInitialized = true;
     initSchemaView();
