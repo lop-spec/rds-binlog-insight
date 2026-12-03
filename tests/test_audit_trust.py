@@ -61,6 +61,11 @@ class TrustTests(unittest.TestCase):
                 b.ch.rows.reset_mock()
                 with self.assertRaises(RawBinlogError):b.detail(locator)
                 b.ch.rows.assert_not_called()
+    def test_sorted_query_uses_columns_present_in_both_read_tiers(self):
+        for archived in (False, True):
+            sql, *_ = rows.build_query(dict(instance='fixture',database='test',table='items'),0,1,archived=archived)
+            self.assertIn('ORDER BY event_epoch_us DESC, source_file_name DESC',sql)
+            self.assertNotIn('source_file_id',sql)
     def test_zero_whitespace_and_unsupported_exact(self):
         for value in (0,'  id  '):
             p={};rows.primary_key_condition({'exact':{'kind':'PRIMARY_KEY','value':value}},p,'id')

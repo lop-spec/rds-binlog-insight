@@ -726,7 +726,7 @@ def build_query(query: dict[str, Any], start: int, end: int, *, row_image_key: s
     else:
         columns, source = ', '.join(RESULT_COLUMNS), ROWS_TABLE
     sql = (f"SELECT {columns} FROM {source} WHERE " + " AND ".join(where)
-           + " ORDER BY event_epoch_us DESC, source_file_id DESC, end_position DESC, row_index DESC, event_id DESC")
+           + " ORDER BY event_epoch_us DESC, source_file_name DESC, end_position DESC, row_index DESC, event_id DESC")
     return sql, params, limit, offset
 
 
