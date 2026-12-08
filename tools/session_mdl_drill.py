@@ -16,6 +16,7 @@ from pymysql.constants import COMMAND
 from app.direct_sessions import DirectSessionReader
 from app.live_sessions import LiveSessions
 from app.session_collector import SessionCollector, DEFAULT_CONFIG
+from app.session_auto_kill import SessionAutoKill
 from app.session_service import SessionService
 from app.session_store import SessionStore
 
@@ -51,12 +52,15 @@ def main():
     query(admin, "CREATE TABLE mdl_drill.unrelated (id BIGINT PRIMARY KEY)")
     query(admin, "CREATE USER 'session_reader'@'%' IDENTIFIED BY ''")
     query(admin, "GRANT SELECT, PROCESS ON *.* TO 'session_reader'@'%'")
+    query(admin, "CREATE USER 'session_app'@'%' IDENTIFIED BY ''")
+    query(admin, "GRANT SELECT ON mdl_drill.* TO 'session_app'@'%'")
+    query(admin, "SET GLOBAL read_only=ON")
     unrelated = connect()
     query(unrelated, "START TRANSACTION READ ONLY")
     query(unrelated, "SELECT * FROM mdl_drill.unrelated")
     holders, ids = [], []
     for _ in range(2):
-        c = connect()
+        c = connect("session_app")
         query(c, "START TRANSACTION READ ONLY")
         query(c, "SELECT * FROM mdl_drill.products")
         holders.append(c)
@@ -89,7 +93,7 @@ def main():
         d = Path(tmp)
         (d / "session-direct.json").write_text(json.dumps({"enabled":True,"instances":{"rm-drill":{"primaryHost":"127.0.0.1"}}}))
         instance = SimpleNamespace(instance_id="rm-drill",host="127.0.0.1",port=3306,user="session_reader",password="")
-        roles = lambda _: {"rn-drill":{"role":"primary","zone":"test"}}
+        roles = lambda _: {"rn-drill":{"role":"secondary","zone":"test"}}
         reader = DirectSessionReader(d, instances=lambda:[instance], roles=roles)
         live = LiveSessions(lambda _: (_ for _ in ()).throw(AssertionError("DAS not used in native drill")), direct=reader)
         store = SessionStore(d / "sessions.sqlite3")
@@ -107,12 +111,27 @@ def main():
             "node_id":"rn-drill","snapshot_us":view["observed_at_us"],"identity":view["identity"],"sessions":blockers}]}
         generated = service.kill_statements(payload)
         assert set(generated["session_ids"]) == set(ids)
-        assert all("KILL CONNECTION" in s and s.startswith("/*FORCE_MASTER*/") for s in generated["statements"])
+        assert all("KILL CONNECTION" in s and s.startswith("/*FORCE_NODE='rn-drill'*/") for s in generated["statements"])
         store.record("rm-drill","rn-drill",view)
         history = store.history("rm-drill","rn-drill",view["observed_at_us"],view["observed_at_us"])
         assert len([s for s in history["sessions"] if s["holder"] and s["blocking"]]) == 2
-        for statement in generated["statements"]:
-            query(admin,statement)
+        # The same feature must also work as the owner-enabled background action, on a read-only node.
+        # Native MySQL ignores proxy comments; the RDS per-node route is independently checked in deployment.
+        (d / "session-auto-kill.json").write_text(json.dumps({"enabled": True, "instances": ["rm-drill"]}))
+        auto = SessionAutoKill(d, reader, store, roles=roles)
+        collector._after_record = auto.process
+        collector._action_status = auto.status
+        live.view("rm-drill", "rn-drill", lambda data, stamp: data, fresh=True)
+        assert collector.read_one("rm-drill", "rn-drill", DEFAULT_CONFIG)
+        denied = store.recent_actions()[0]
+        assert denied["status"] == "error" and "1095" in denied["result"]["error"], denied
+        assert query(admin, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID IN (%s,%s)" % tuple(ids))[0][0] == 2
+        query(admin, "GRANT CONNECTION_ADMIN ON *.* TO 'session_reader'@'%'")
+        assert collector.read_one("rm-drill", "rn-drill", DEFAULT_CONFIG)
+        actions = [a for a in store.recent_actions() if a["status"] == "terminated"]
+        assert {a["session_id"] for a in actions} == set(ids), actions
+        assert all(a["evidence"]["reasons"] == ["mdl_blocker"] and not a["result"]["connection_remaining"] for a in actions)
+        assert query(unrelated, "SELECT 1") == ((1,),), "unrelated read transaction must survive"
         rename_thread.join(10)
         prepare_thread.join(10)
         assert not rename_thread.is_alive() and not prepare_thread.is_alive() and not errors, errors
@@ -121,7 +140,8 @@ def main():
         assert final["holders"]["waiters"] == 0 and final["holders"]["confirmed"] == 0
         assert service.kill_statements(payload)["statements"] == [], "old ended connections must not be generated again"
         print(json.dumps({"native_mysql":query(admin,"SELECT VERSION()")[0][0],"proven_idle_read_holders":2,"prepare_abnormal":True,
-                          "generated_kills_executed":2,"rename_completed":True,"lock_waits_after":0,"stale_selection_kills":0}))
+                          "automatic_kills_executed":2,"connection_admin_required":True,"unrelated_transaction_preserved":True,
+                          "rename_completed":True,"lock_waits_after":0,"stale_selection_kills":0}))
     for c in [unrelated,ddl,prepared,*holders,admin]:
         try:c.close()
         except Exception:pass

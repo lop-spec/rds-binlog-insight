@@ -61,8 +61,11 @@ def load_config(data_dir: Path) -> dict[str, Any]:
 class SessionCollector:
     def __init__(self, live: LiveSessions, store: SessionStore, *, config_loader: Callable[[], dict[str, Any]],
                  nodes: Callable[[], list[tuple[str, str]]], default_instances: Callable[[], list[str]],
-                 wall_us: Callable[[], int] = lambda: time.time_ns() // 1000) -> None:
+                 wall_us: Callable[[], int] = lambda: time.time_ns() // 1000,
+                 after_record: Callable[[str, str, dict[str, Any]], Any] | None = None,
+                 action_status: Callable[[], dict[str, Any]] | None = None) -> None:
         self.live, self.store = live, store
+        self._after_record, self._action_status = after_record, action_status
         self._config_loader, self._nodes, self._default_instances, self._wall_us = config_loader, nodes, default_instances, wall_us
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -103,6 +106,12 @@ class SessionCollector:
                 LOGGER.info("session retention recovered: instance=%s node=%s after %d failed reads", instance, node, state["failures"])
             state.update(failures=0, next_us=0, last_ok_us=view["observed_at_us"], last_error=None, reads=state["reads"] + 1,
                          abnormal=view["overview"]["abnormal"], written=written)
+        # Capture the pre-action evidence first. Action failures must not back off the normal read loop.
+        if self._after_record is not None:
+            try:
+                self._after_record(instance, node, view)
+            except Exception:
+                LOGGER.exception("session retention: post-record action failed instance=%s node=%s", instance, node)
         return True
 
     def _failed(self, key: tuple[str, str], state: dict[str, Any], code: str, message: str, config: dict[str, Any]) -> None:
@@ -174,4 +183,5 @@ class SessionCollector:
                       "consecutive_failures": state["failures"], "reads": state["reads"], "abnormal_now": state.get("abnormal")}
                      for (instance, node), state in sorted(self._state.items())]
         return {"enabled": bool(config["enabled"]), "interval_seconds": config["intervalSeconds"], "retention_days": config["retentionDays"],
-                "running": self._thread is not None and self._thread.is_alive() and not self._stop.is_set(), 'loop_error': self._loop_error, "nodes": nodes, "store": self.store.stats()}
+                "running": self._thread is not None and self._thread.is_alive() and not self._stop.is_set(), 'loop_error': self._loop_error, "nodes": nodes, "store": self.store.stats(),
+                **({"auto_kill": self._action_status()} if self._action_status is not None else {})}

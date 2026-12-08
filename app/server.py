@@ -50,6 +50,7 @@ from .general_log_collector import GeneralLogCollector, GeneralLogConfig
 from .live_sessions import MAX_DIRECT_READS, LiveSessions, LiveSessionsError
 from .mongo_sessions import MongoNodeBook, is_mongo
 from .session_collector import SessionCollector, load_config as load_session_retention
+from .session_auto_kill import SessionAutoKill
 from .session_service import SessionRequestError, SessionService
 from .session_store import SessionStore
 from .session_view import parse_thresholds
@@ -446,9 +447,11 @@ class Application:
         self.session_store = SessionStore(self.data_dir / "session-history.sqlite3")
         registered_nodes = lambda: [(item.config.instance_id, item.config.node_id) for item in self.slow_logs if item.config.node_id] + self.mongo_nodes.pairs()  # noqa: E731
         node_roles = lambda instance: self.mongo_nodes.lookup(instance) if is_mongo(instance) else self.node_roles.lookup(instance)  # noqa: E731
+        self.session_auto_kill = SessionAutoKill(self.data_dir, self.direct_sessions, self.session_store, roles=node_roles)
         self.session_collector = SessionCollector(
             self.live_sessions, self.session_store, config_loader=lambda: load_session_retention(self.data_dir), nodes=registered_nodes,
             default_instances=lambda: [self.metadata.load_settings().db_instance_id] + [item["instanceId"] for item in self.mongo.entries if item.get("enabled")],
+            after_record=self.session_auto_kill.process, action_status=self.session_auto_kill.status,
         )
         self.sessions = SessionService(self.live_sessions, self.session_store, self.session_collector, nodes=registered_nodes,
                                        roles=node_roles, mongo_instances=self.mongo_nodes.instances)

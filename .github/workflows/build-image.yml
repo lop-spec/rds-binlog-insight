@@ -25,16 +25,16 @@ on:
         default: false
   push:
     tags:
-      - v1.42.23-rawoss
+      - v1.42.24-rawoss
 
 permissions:
   contents: read
   packages: write
 
 env:
-  VERSION: 1.42.23-rawoss
-  LOCAL_IMAGE: local/rds-binlog-insight:1.42.23-rawoss
-  LOCAL_CLICKHOUSE_IMAGE: local/rds-binlog-insight-clickhouse:1.42.23-rawoss
+  VERSION: 1.42.24-rawoss
+  LOCAL_IMAGE: local/rds-binlog-insight:1.42.24-rawoss
+  LOCAL_CLICKHOUSE_IMAGE: local/rds-binlog-insight-clickhouse:1.42.24-rawoss
 
 jobs:
   recovery-isolation:
@@ -232,6 +232,7 @@ jobs:
             tests.test_session_view \
             tests.test_session_store \
             tests.test_session_collector \
+            tests.test_session_auto_kill \
             tests.test_session_service \
             tests.test_live_sessions \
             tests.test_mongo_sessions \
@@ -282,7 +283,7 @@ jobs:
             --entrypoint python --workdir /src --volume "$PWD:/src:ro" \
             "$LOCAL_IMAGE" -m tools.benchmark_index_layout --raw-event-index --rows 16384
 
-      - name: Verify real idle-read MDL blockers and generated connection kills
+      - name: Verify real idle-read blockers and automatic readonly-node connection kills
         shell: bash
         run: |
           set -euo pipefail

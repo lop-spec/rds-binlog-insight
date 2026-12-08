@@ -37,6 +37,10 @@ CREATE TABLE IF NOT EXISTS abnormal (
   holder INTEGER NOT NULL, holder_basis TEXT NOT NULL, sql TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS abnormal_span ON abnormal (instance, node, last_us);
 CREATE INDEX IF NOT EXISTS abnormal_session ON abnormal (instance, node, session_id, last_us);
+CREATE TABLE IF NOT EXISTS session_action (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts_us INTEGER NOT NULL,
+  instance TEXT NOT NULL, node TEXT NOT NULL, session_id INTEGER NOT NULL,
+  status TEXT NOT NULL, evidence TEXT NOT NULL, result TEXT NOT NULL);
 """
 
 
@@ -74,6 +78,22 @@ class SessionStore:
             for row in flagged:
                 self._merge(conn, instance, node, ts_us, row, gap_us)
         return len(flagged)
+
+    def action_started(self, instance: str, node: str, session_id: int, ts_us: int, evidence: dict[str, Any]) -> int:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("PRAGMA synchronous=FULL")
+            cursor = conn.execute("INSERT INTO session_action (ts_us,instance,node,session_id,status,evidence,result) VALUES (?,?,?,?,?,?,?)",
+                                  (ts_us, instance, node, session_id, "pending", json.dumps(evidence, ensure_ascii=False), "{}"))
+            return cursor.lastrowid
+
+    def action_finished(self, action_id: int, status: str, result: dict[str, Any]) -> None:
+        with self._lock, closing(self._connect()) as conn, conn:
+            conn.execute("UPDATE session_action SET status=?,result=? WHERE id=?", (status, json.dumps(result, ensure_ascii=False), action_id))
+
+    def recent_actions(self) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            rows = conn.execute("SELECT * FROM session_action ORDER BY id DESC LIMIT 20").fetchall()
+        return [{**dict(row), "evidence": json.loads(row["evidence"]), "result": json.loads(row["result"])} for row in rows]
 
     @staticmethod
     def _merge(conn: sqlite3.Connection, instance: str, node: str, ts_us: int, row: dict[str, Any], gap_us: int) -> None:
@@ -149,6 +169,7 @@ class SessionStore:
         with self._lock, closing(self._connect()) as conn, conn:
             removed = conn.execute("DELETE FROM abnormal WHERE last_us<?", (before_us,)).rowcount
             removed += conn.execute("DELETE FROM snapshot WHERE ts_us<?", (before_us,)).rowcount
+            removed += conn.execute("DELETE FROM session_action WHERE ts_us<? AND status<>'pending'", (before_us,)).rowcount
         return removed
 
     def stats(self) -> dict[str, Any]:

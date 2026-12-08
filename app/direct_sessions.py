@@ -35,6 +35,7 @@ import logging
 import re
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
@@ -214,28 +215,41 @@ class DirectSessionReader:
             return f"/*FORCE_NODE='{node_id}'*/ ", str(item.host), int(item.port), str(item.user), str(item.password)
         raise DirectSessionError("direct_role_unknown", f"节点角色未知（{role or '空'}），不能决定走哪个地址")
 
-    def read(self, instance_id: str, node_id: str) -> dict[str, Any]:
-        """The DAS-shaped ``Data`` of one node, read now; ``DirectSessionError`` when it cannot be trusted."""
-        if _is_mongo(instance_id):
-            if self._mongo is None:
-                raise DirectSessionError("direct_not_configured", "没有 MongoDB 直连读取器")
-            return self._mongo.read(instance_id, node_id)
+    @contextmanager
+    def connection(self, instance_id: str, node_id: str):
+        """Reuse the registered credential and route; callers never receive the password."""
         config = self.config()
         hint, host, port, user, password = self._endpoint(instance_id, node_id)
-        expected_read_only = 0 if not hint else 1
-        users = list(dict.fromkeys([*INTERNAL_USERS, *config["excludeUsers"]]))
-        sql = hint + SESSION_SQL.format(max_ms=int(config["maxExecutionMs"]), users=", ".join(["%s"] * len(users)))
         connect = self._connect
         if connect is None:
             import pymysql
             connect = pymysql.connect
-        started = self._wall()
         try:
             connection = connect(host=host, port=port, user=user, password=password, charset="utf8mb4", autocommit=True,
                                  connect_timeout=config["connectTimeoutSeconds"], read_timeout=config["readTimeoutSeconds"],
                                  write_timeout=config["readTimeoutSeconds"])
         except Exception as exc:  # noqa: BLE001 - every failure becomes a reason the caller logs, then it reads DAS
             raise DirectSessionError("direct_connect_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
+        try:
+            yield hint, connection
+        finally:
+            connection.close()
+
+    def read(self, instance_id: str, node_id: str, *, connection=None) -> dict[str, Any]:
+        """Read now, optionally on the executor's connection so recheck and action share a route."""
+        if _is_mongo(instance_id):
+            if self._mongo is None:
+                raise DirectSessionError("direct_not_configured", "没有 MongoDB 直连读取器")
+            return self._mongo.read(instance_id, node_id)
+        if connection is None:
+            with self.connection(instance_id, node_id) as (_, opened):
+                return self.read(instance_id, node_id, connection=opened)
+        config = self.config()
+        hint, host, port, _, _ = self._endpoint(instance_id, node_id)
+        expected_read_only = 0 if not hint else 1
+        users = list(dict.fromkeys([*INTERNAL_USERS, *config["excludeUsers"]]))
+        sql = hint + SESSION_SQL.format(max_ms=int(config["maxExecutionMs"]), users=", ".join(["%s"] * len(users)))
+        started = self._wall()
         try:
             with connection.cursor() as cursor:
                 cursor.execute(sql, users)                       # the account names are bound parameters, never part of the text
@@ -253,11 +267,6 @@ class DirectSessionReader:
             if tuple(getattr(exc, "args", ())[:1]) == (1227,):           # ER_SPECIFIC_ACCESS_DENIED_ERROR: no PROCESS privilege
                 raise DirectSessionError("direct_no_process_privilege", "只读账号缺少 PROCESS 权限，看不到其他会话（需 DBA 执行 GRANT PROCESS）") from exc
             raise DirectSessionError("direct_query_failed", f"{type(exc).__name__}: {str(exc)[:200]}") from exc
-        finally:
-            try:
-                connection.close()
-            except Exception:  # noqa: BLE001 - closing a dead connection is not a second failure
-                pass
         finished = self._wall()
         data, server_id, read_only = build_data(rows, (started + finished) / 2)
         if not rows:
