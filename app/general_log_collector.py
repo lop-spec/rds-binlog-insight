@@ -418,6 +418,8 @@ class GeneralLogCollector:
     def _connect(self, user: str, password: str):
         import pymysql
 
+        if user.lower() == "root":
+            raise ValueError("General Log 采集和清理禁止使用 root；root 仅供专用结束连接执行器")
         return pymysql.connect(
             host=self.config.host,
             port=self.config.port,

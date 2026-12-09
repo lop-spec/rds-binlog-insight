@@ -511,6 +511,8 @@ class SchemaReader:
     def _connect(self):
         import pymysql
 
+        if self.config.user.lower() == "root":
+            raise SchemaDiffError("查询和结构对比禁止使用 root；root 仅供专用结束连接执行器")
         return pymysql.connect(
             host=self.config.host,
             port=self.config.port,

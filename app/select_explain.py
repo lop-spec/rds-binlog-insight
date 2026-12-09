@@ -146,6 +146,8 @@ class SelectExplainWorker:
     # ---------------- MySQL ----------------
 
     def _mysql(self):
+        if self.config.user.lower() == "root":
+            raise ValueError("EXPLAIN 禁止使用 root；root 仅供专用结束连接执行器")
         if self._conn is None:
             import pymysql
 

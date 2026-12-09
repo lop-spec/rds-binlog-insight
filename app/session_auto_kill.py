@@ -1,8 +1,3 @@
-"""Owner-enabled automatic connection kills, only after the existing background node scan.
-
-No HTTP execution endpoint. The primary stays read-only to this feature. Reuse the direct
-reader, MDL classifier, routed statement generator, and session history/audit database.
-"""
 from __future__ import annotations
 
 import json
@@ -13,10 +8,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .session_view import build_kill_statements, build_session_view
+from .session_kill_client import SessionKillClient
+from .session_kill_policy import HOUR_SECONDS, reasons, same_node
 
 LOGGER = logging.getLogger(__name__)
 CONFIG_NAME = "session-auto-kill.json"
-HOUR_SECONDS = 3600
 
 
 def load_config(data_dir: Path) -> dict[str, Any]:
@@ -32,29 +28,11 @@ def load_config(data_dir: Path) -> dict[str, Any]:
     return {"enabled": raw["enabled"], "instances": list(dict.fromkeys(instances))}
 
 
-def reasons(row: dict[str, Any], view: dict[str, Any]) -> list[str]:
-    if row.get("protected"):
-        return []
-    result = []
-    if row.get("holder") and view.get("holders", {}).get("status") == "ok":
-        result.append("mdl_blocker")
-    if row.get("running") and row.get("seconds", 0) > HOUR_SECONDS:
-        result.append("sql_over_1h")
-    if row.get("trx_seconds", 0) > HOUR_SECONDS:
-        result.append("transaction_over_1h")
-    return result
-
-
-def same_node(before: dict[str, Any], after: dict[str, Any]) -> bool:
-    return (after.get("read_only") == 1 and
-            all(before.get(k) not in (None, "") and before[k] == after.get(k)
-                for k in ("server_id", "hostname", "server_uuid")))
-
-
 class SessionAutoKill:
     def __init__(self, data_dir: Path, reader, store, *, roles: Callable,
                  wall_us: Callable[[], int] = lambda: time.time_ns() // 1000) -> None:
         self.data_dir, self.reader, self.store, self.roles, self.wall_us = Path(data_dir), reader, store, roles, wall_us
+        self.executor = SessionKillClient(self.data_dir)
         self._nodes: dict[tuple[str, str], dict[str, Any]] = {}
         self._lock = threading.Lock()
 
@@ -107,9 +85,11 @@ class SessionAutoKill:
                                                        {"identity": fresh["identity"], "session": current, "reasons": why, "statement": sql})
                     result: dict[str, Any] = {"kill_returned_ok": False}
                     try:
-                        with connection.cursor() as cursor:
-                            cursor.execute(sql)
-                        result["kill_returned_ok"] = True
+                        result.update(self.executor.terminate(instance, node, fresh["identity"], current))
+                        if result.get("skipped"):
+                            self.store.action_finished(action, "skipped", result)
+                            state["skipped"] += 1
+                            continue
                         after = self._view(instance, node, connection)
                         if not same_node(fresh["identity"], after["identity"]):
                             raise ValueError("KILL 后核对落点变化，执行结果未知")
@@ -129,7 +109,8 @@ class SessionAutoKill:
                                        instance, node, current["session_id"], ",".join(why), status, action)
                     except Exception as exc:
                         result.update(error_type=type(exc).__name__, error=str(exc)[:300], checked_us=self.wall_us())
-                        self.store.action_finished(action, "unknown" if result["kill_returned_ok"] else "error", result)
+                        result["kill_returned_ok"] = getattr(exc, "kill_returned_ok", None)
+                        self.store.action_finished(action, "error" if result["kill_returned_ok"] is False else "unknown", result)
                         state["errors"].append({"session_id": current["session_id"], "message": result["error"]})
                         LOGGER.exception("session auto kill failed: instance=%s node=%s action=%s", instance, node, action)
                         # A permission or broken-channel error cannot succeed on other sessions on this same connection.
@@ -151,4 +132,5 @@ class SessionAutoKill:
             nodes = [{"instance_id": inst, "node_id": node, **state} for (inst, node), state in sorted(self._nodes.items())
                      if inst in config["instances"]]
         return {**config, "roles": ["secondary"], "sql_over_seconds": HOUR_SECONDS, "transaction_over_seconds": HOUR_SECONDS,
-                "mdl_immediate": True, "nodes": nodes, "recent_actions": self.store.recent_actions()}
+                "mdl_immediate": True, "read_user": "registered_readonly", "kill_executor": "isolated_root",
+                "executor_available": self.executor.socket_path.is_socket(), "nodes": nodes, "recent_actions": self.store.recent_actions()}

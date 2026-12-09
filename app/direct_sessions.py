@@ -220,6 +220,8 @@ class DirectSessionReader:
         """Reuse the registered credential and route; callers never receive the password."""
         config = self.config()
         hint, host, port, user, password = self._endpoint(instance_id, node_id)
+        if user.lower() == "root":
+            raise DirectSessionError("direct_root_forbidden", "会话读取禁止使用 root；root 仅供专用结束连接执行器")
         connect = self._connect
         if connect is None:
             import pymysql

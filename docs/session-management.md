@@ -43,7 +43,7 @@
 
 ## 备节点自动处理
 
-私有 `data/session-auto-kill.json`：`{"enabled":true,"instances":["rm-example"]}`。只列本次已授权的实例；没有文件或 `enabled:false` 时不执行。热读取，不需要为授权或开关重启。账号、密码和备节点只读代理地址复用 `schema-instances.json`，不用维护账号，不开放 HTTP 执行入口。
+私有 `data/session-auto-kill.json`：`{"enabled":true,"instances":["rm-example"]}`。只列本次已授权的实例；没有文件或 `enabled:false` 时不执行。配置热读取。查询与复核使用 `schema-instances.json` 的既有只读账号，终止连接使用独立的 root 执行器；不开放 HTTP 执行入口。
 
 沿用后台留存扫描与原频率，保存处理前证据后执行。范围仅限 `secondary` 且实际 `read_only=1` 的节点：
 
@@ -51,9 +51,17 @@
 - Query / Execute / Prepare / Fetch / Field List 等正在执行的 SQL，执行时间严格大于 3600 秒。
 - 未提交事务的持续时间严格大于 3600 秒，包括 Sleep 和只读事务；普通空闲连接不算。正好 3600 秒不触发这两项。
 
-沿用复制线程、系统线程和平台账号保护；主节点只保留原提示，不自动执行。每条都是带本节点 Hint 的 `KILL CONNECTION`。执行前在执行连接上实时重查节点和连接身份、持锁关系或超时条件；执行后查服务端连接是否消失以及剩余锁等待，不把命令返回 OK 当作已解除。已变化或自然结束的连接不执行；不增加等待时长、比例、批次数上限或新的审批。
+沿用复制线程、系统线程和平台账号保护；主节点只保留原提示，不自动执行。每条都是带本节点 Hint 的 `KILL CONNECTION`。执行前使用既有只读账号实时重查连接身份、持锁关系或超时条件，并核对 root 执行连接的节点身份；执行后查服务端连接是否消失以及剩余锁等待，不把命令返回 OK 当作已解除。已变化或自然结束的连接不执行；不增加等待时长、比例、批次数上限或新的审批。
 
-MySQL 8.0 执行账号除了现有读取权限，还需要由管理员授予 `CONNECTION_ADMIN` 才能结束其他普通账号的会话；不需要 `SUPER` 或 `SYSTEM_USER`，也不自动授予这些权限。权限不足、连接错误及执行结果未知均留痕，下轮仍按原扫描核查。
+### root 的唯一用途
+
+`app.session_kill_executor` 在独立容器运行，沿用非 root 操作系统用户。定时任务的原始 `config.ini` 仅只读挂载到这个容器，数据库 root 口令只在执行器进程内读取；主应用、其他 worker、通用查询配置与环境变量均不接收此口令。原定时任务及其配置不修改。
+
+执行器只监听权限 0600 的 Unix socket（父目录 0700），没有 TCP 端口；协议只接受实例、节点、完整节点身份和连接身份，不接受 SQL 字符串或任意连接地址。实例与只读代理地址由执行器专用配置绑定，节点必须在既有慢日志登记中。执行器独立使用既有只读账号再次判定三类触发条件，复核实际 `read_only=1`、节点 UUID、连接来源端口及事务身份，拒绝主节点、受保护线程及已经变化的对象。
+
+root 连接只进行固定的自身/节点身份检查以及由整数连接号生成的带节点 Hint 的 `KILL CONNECTION`，不读取业务表、不执行通用 SELECT、DML、DDL、授权或日志清理。SQL Insight 的会话读取、结构对比、General Log 采集/清理和 EXPLAIN 入口明确拒绝 root。连接初始化由数据库驱动完成。执行器不改变数据库账号权限；错误或结果未知均写入原动作记录，下轮沿用原扫描。
+
+部署时用同一云端 CI 镜像运行 `python -m app.session_kill_executor --data-dir <只读配置目录> --policy <专用配置JSON> --socket <Unix socket>`。专用配置只有 `instance`、`host`、`port`、`readUser`、`credentialFile`，不包含口令；前四项必须匹配只读配置。仅执行器挂载原始凭据文件，主应用仅共享 socket 目录。状态增加 `read_user`、`kill_executor`、`executor_available`，每条成功动作记录实际执行账号。
 
 处理前意图、节点身份、连接/SQL、命中原因、实际 KILL 和处理后结果记入原 `session-history.sqlite3` 的 `session_action` 表，已结束记录沿用原七天留存，结果未确认的 pending 不自动清除。`GET /api/sessions/status` 的 `auto_kill` 给当前规则、每节点最后处理结果及最近 20 条动作；20 只是显示数，不是执行上限。关闭只改本文件，不停扫描，不改已有页面入口。
 
