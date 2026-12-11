@@ -165,12 +165,71 @@ def main():
                         if command in ("Connect", "Quit"):
                             continue
                         assert command == "Query" and (sql.startswith("SET NAMES ") or sql == "/*FORCE_NODE='rn-drill'*/ " + IDENTITY_SQL or sql in ["/*FORCE_NODE='rn-drill'*/ KILL CONNECTION " + str(i) for i in ids]), (command, sql)
+            fast_holders, fast_ids = [], []
+            for _ in range(24):
+                holder = connect("session_app")
+                query(holder, "START TRANSACTION READ ONLY")
+                query(holder, "SELECT * FROM mdl_drill.old_products")
+                fast_holders.append(holder)
+                fast_ids.append(query(holder, "SELECT CONNECTION_ID()")[0][0])
+            fast_ddl = connect()
+            fast_ddl_id = query(fast_ddl, "SELECT CONNECTION_ID()")[0][0]
+            fast_errors = []
+
+            def alter():
+                try:
+                    query(fast_ddl, "ALTER TABLE mdl_drill.old_products ADD COLUMN fast_release INT")
+                except Exception as exc:
+                    fast_errors.append(str(exc))
+
+            fast_thread = threading.Thread(target=alter)
+            fast_thread.start()
+            until(lambda: query(admin, f"SELECT ID FROM information_schema.PROCESSLIST WHERE ID={fast_ddl_id} AND STATE='Waiting for table metadata lock'"))
+            with reader.connection("rm-drill", "rn-drill") as (_, checked):
+                fast_view = auto.target_reader.read("rm-drill", "rn-drill", checked)
+            assert {row["session_id"] for row in fast_view["sessions"] if row["holder"]} == set(fast_ids)
+            query(fast_holders[0], "ROLLBACK")
+            fast_holders[0].close()
+            started = time.monotonic()
+            # 原始候选里一个连接已自然结束，仍须继续处理其余真实持锁者。
+            state = auto.process("rm-drill", "rn-drill", fast_view)
+            assert state["skipped"] == 1 and state["terminated"] == 23 and not state["errors"], state
+            fast_thread.join(5)
+            fast_seconds = time.monotonic() - started
+            assert not fast_thread.is_alive() and not fast_errors and fast_seconds < 5, (fast_errors, fast_seconds)
+            auto.start(pairs)
+            detected = connect("session_app")
+            query(detected, "START TRANSACTION READ ONLY")
+            query(detected, "SELECT * FROM mdl_drill.old_products")
+            detected_id = query(detected, "SELECT CONNECTION_ID()")[0][0]
+            detector_ddl = connect()
+            detector_errors = []
+
+            def drop_column():
+                try:
+                    query(detector_ddl, "ALTER TABLE mdl_drill.old_products DROP COLUMN fast_release")
+                except Exception as exc:
+                    detector_errors.append(str(exc))
+
+            detector_started = time.monotonic()
+            detector_thread = threading.Thread(target=drop_column)
+            detector_thread.start()
+            detector_thread.join(5)
+            detector_seconds = time.monotonic() - detector_started
+            auto.shutdown()
+            assert not detector_thread.is_alive() and not detector_errors and detector_seconds < 5, (detector_errors, detector_seconds)
+            assert not query(admin, f"SELECT ID FROM information_schema.PROCESSLIST WHERE ID={detected_id}")
+            assert query(unrelated, "SELECT 1") == ((1,),)
+            for holder in fast_holders[1:] + [detected, fast_ddl, detector_ddl]:
+                holder.close()
             reader_connection = connect("session_reader")
             assert "CONNECTION_ADMIN" not in str(query(reader_connection, "SHOW GRANTS"))
             reader_connection.close()
             print(json.dumps({"native_mysql":query(admin,"SELECT VERSION()")[0][0],"automatic_root_kills":2,"mdl_waits_after":0,
                               "root_sql_scope_verified":True,"arbitrary_sql_rejected":True,"quiet_transaction_preserved":True,
-                              "primary_not_killed":True,"readonly_account_unchanged":True}))
+                              "primary_not_killed":True,"readonly_account_unchanged":True,
+                              "fast_batch_kills":23,"fast_batch_seconds":round(fast_seconds,3),
+                              "independent_detection_seconds":round(detector_seconds,3),"naturally_ended_continues_batch":True}))
         finally:
             server.shutdown()
             server.server_close()

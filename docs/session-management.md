@@ -45,7 +45,7 @@
 
 私有 `data/session-auto-kill.json`：`{"enabled":true,"instances":["rm-example"]}`。只列本次已授权的实例；没有文件或 `enabled:false` 时不执行。配置热读取。查询与复核使用 `schema-instances.json` 的既有只读账号，终止连接使用独立的 root 执行器；不开放 HTTP 执行入口。
 
-沿用后台留存扫描与原频率，保存处理前证据后执行。范围仅限 `secondary` 且实际 `read_only=1` 的节点：
+自动处理独立于每分钟留存：每个已启用备节点各有工作线程，每秒检查元数据锁，节点之间互不等待。只读取存在等待的表及相关连接；同表同类型等待用两个不同线程代表核对冲突，保留全部持锁者，排队数量不会扩大逐条处理的读取量。每批完成立即重查并处理新出现的持锁者，无需等下一分钟。超过一小时的 SQL 和事务仍每 60 秒检查。保存处理前证据后执行，范围仅限 `secondary` 且实际 `read_only=1` 的节点：
 
 - 锁关系已完整证实的 MDL 持锁业务连接，不等时长；不把排队受害者当持锁者。
 - Query / Execute / Prepare / Fetch / Field List 等正在执行的 SQL，执行时间严格大于 3600 秒。
@@ -59,9 +59,9 @@
 
 执行器只监听权限 0600 的 Unix socket（父目录 0700），没有 TCP 端口；协议只接受实例、节点、完整节点身份和连接身份，不接受 SQL 字符串或任意连接地址。实例与只读代理地址由执行器专用配置绑定，节点必须在既有慢日志登记中。执行器独立使用既有只读账号再次判定三类触发条件，复核实际 `read_only=1`、节点 UUID、连接来源端口及事务身份，拒绝主节点、受保护线程及已经变化的对象。
 
-root 连接只进行固定的自身/节点身份检查以及由整数连接号生成的带节点 Hint 的 `KILL CONNECTION`，不读取业务表、不执行通用 SELECT、DML、DDL、授权或日志清理。SQL Insight 的会话读取、结构对比、General Log 采集/清理和 EXPLAIN 入口明确拒绝 root。连接初始化由数据库驱动完成。执行器不改变数据库账号权限；错误或结果未知均写入原动作记录，下轮沿用原扫描。
+root 连接只进行固定的自身/节点身份检查以及由整数连接号生成的带节点 Hint 的 `KILL CONNECTION`，不读取业务表、不执行通用 SELECT、DML、DDL、授权或日志清理。SQL Insight 的会话读取、结构对比、General Log 采集/清理和 EXPLAIN 入口明确拒绝 root。连接初始化由数据库驱动完成。执行器不改变数据库账号权限；不同备节点可同时执行，同节点顺序处理。连接已结束（含执行时返回 1094）记录为跳过并复查其已不存在，继续同批其他连接；其他错误或结果未知写入原动作记录，由该节点后续检查复核。
 
-部署时用同一云端 CI 镜像运行 `python -m app.session_kill_executor --data-dir <只读配置目录> --policy <专用配置JSON> --socket <Unix socket>`。专用配置只有 `instance`、`host`、`port`、`readUser`、`credentialFile`，不包含口令；前四项必须匹配只读配置。仅执行器挂载原始凭据文件，主应用仅共享 socket 目录。状态增加 `read_user`、`kill_executor`、`executor_available`，每条成功动作记录实际执行账号。
+部署时用同一云端 CI 镜像运行 `python -m app.session_kill_executor --data-dir <只读配置目录> --policy <专用配置JSON> --socket <Unix socket>`。专用配置只有 `instance`、`host`、`port`、`readUser`、`credentialFile`，不包含口令；前四项必须匹配只读配置。仅执行器挂载原始凭据文件，主应用仅共享 socket 目录。状态包含 `read_user`、`kill_executor`、`executor_available`、`mdl_interval_seconds`、`parallel_nodes` 及各节点工作线程、最近扫描时间和耗时，每条成功动作记录实际执行账号。
 
 处理前意图、节点身份、连接/SQL、命中原因、实际 KILL 和处理后结果记入原 `session-history.sqlite3` 的 `session_action` 表，已结束记录沿用原七天留存，结果未确认的 pending 不自动清除。`GET /api/sessions/status` 的 `auto_kill` 给当前规则、每节点最后处理结果及最近 20 条动作；20 只是显示数，不是执行上限。关闭只改本文件，不停扫描，不改已有页面入口。
 

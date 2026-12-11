@@ -451,12 +451,13 @@ class Application:
         self.session_collector = SessionCollector(
             self.live_sessions, self.session_store, config_loader=lambda: load_session_retention(self.data_dir), nodes=registered_nodes,
             default_instances=lambda: [self.metadata.load_settings().db_instance_id] + [item["instanceId"] for item in self.mongo.entries if item.get("enabled")],
-            after_record=self.session_auto_kill.process, action_status=self.session_auto_kill.status,
+            action_status=self.session_auto_kill.status,
         )
         self.sessions = SessionService(self.live_sessions, self.session_store, self.session_collector, nodes=registered_nodes,
                                        roles=node_roles, mongo_instances=self.mongo_nodes.instances)
         if os.environ.get("RDS_BINLOG_TEST_MODE") != "1":
             self.session_collector.start()
+            self.session_auto_kill.start(registered_nodes)
         try:
             self.schema_diff = SchemaDiffService(name_resolver=self._rds_instance_name)
         except SchemaDiffError as exc:
@@ -962,6 +963,8 @@ class Application:
             self.node_roles.shutdown()
         if getattr(self, 'pod_inventory', None) is not None:
             self.pod_inventory.shutdown()
+        if getattr(self, 'session_auto_kill', None) is not None:
+            self.session_auto_kill.shutdown()
         if getattr(self, 'session_collector', None) is not None:
             self.session_collector.shutdown()
         if getattr(self, 'mongo_nodes', None) is not None:

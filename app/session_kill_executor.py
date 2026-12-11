@@ -7,6 +7,7 @@ import logging
 import os
 import socket
 import socketserver
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ from .direct_sessions import DirectSessionReader
 from .schema_diff import load_instances
 from .session_kill_client import MAX_MESSAGE_BYTES, SOCKET_RELATIVE
 from .session_kill_policy import reasons, same_node, same_session
-from .session_view import build_session_view
+from .session_kill_reader import KillSessionReader
 
 LOGGER = logging.getLogger(__name__)
 IDENTITY_SQL = "SELECT CURRENT_USER(),@@server_id,@@hostname,@@server_uuid,@@read_only"
@@ -29,6 +30,9 @@ class RootKillExecutor:
         if set(self.policy) != {"instance", "host", "port", "readUser", "credentialFile"}:
             raise ValueError("专用执行器配置字段不完整")
         self.reader = DirectSessionReader(self.data_dir, instances=self._instances, roles=self._roles)
+        self.target_reader = KillSessionReader(self.reader)
+        self._node_locks: dict[str, threading.Lock] = {}
+        self._lock = threading.Lock()
 
     def _instances(self):
         items = load_instances({"RDS_BINLOG_SCHEMA_CONFIG": str(self.data_dir / "schema-instances.json")})
@@ -68,7 +72,9 @@ class RootKillExecutor:
         auto = json.loads((self.data_dir / "session-auto-kill.json").read_text(encoding="utf-8"))
         if auto.get("enabled") is not True or instance not in auto.get("instances", []):
             raise ValueError("自动处理已关闭")
-        with self.reader.connection(instance, node) as (hint, readonly):
+        with self._lock:
+            node_lock = self._node_locks.setdefault(node, threading.Lock())
+        with node_lock, self.reader.connection(instance, node) as (hint, readonly):
             if not hint:
                 raise ValueError("缺少备节点路由")
             # 口令只在这个进程原位读取，不通过 socket、环境或命令参数传递。
@@ -85,7 +91,7 @@ class RootKillExecutor:
                     identity = {"server_id": int(sid), "hostname": str(hostname), "server_uuid": str(server_uuid), "read_only": int(ro)}
                     if account.split("@")[0] != "root" or not same_node(request["identity"], identity):
                         raise ValueError("root 连接的身份或节点不符合要求")
-                    fresh = build_session_view(self.reader.read(instance, node, connection=readonly), 0)
+                    fresh = self.target_reader.read(instance, node, readonly, request["session"]["session_id"])
                     if not same_node(identity, fresh["identity"]):
                         raise ValueError("只读复核与执行连接的节点不同")
                     current = next((row for row in fresh["sessions"] if row["session_id"] == request["session"]["session_id"]), None)
@@ -93,15 +99,22 @@ class RootKillExecutor:
                     if current is None or not same_session(request["session"], current) or not why:
                         return {"ok": True, "kill_returned_ok": False, "skipped": "连接已变化或不再满足处理条件"}
                     # root 的业务动作只有这一条，由整数连接号生成，调用方不能提供 SQL。
-                    cursor.execute(hint + "KILL CONNECTION " + str(current["session_id"]))
+                    try:
+                        cursor.execute(hint + "KILL CONNECTION " + str(current["session_id"]))
+                    except pymysql.err.OperationalError as exc:
+                        if exc.args[0] != 1094:
+                            raise
+                        return {"ok": True, "kill_returned_ok": False, "already_gone": True,
+                                "skipped": "连接在执行前已结束", "executor": account, "identity": identity}
                     LOGGER.warning("root connection terminated instance=%s node=%s id=%s reasons=%s", instance, node, current["session_id"], ",".join(why))
                     return {"ok": True, "kill_returned_ok": True, "executor": account, "identity": identity, "reasons": why}
             finally:
                 root.close()
 
 
-class KillServer(socketserver.TCPServer):
+class KillServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = False
+    daemon_threads = True
 
     def __init__(self, path: Path, executor: RootKillExecutor):
         self.address_family = socket.AF_UNIX
